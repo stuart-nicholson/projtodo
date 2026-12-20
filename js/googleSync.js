@@ -1,0 +1,96 @@
+// Path A Sync Client: Talks to Google Apps Script Web App (/exec) with zero CORS preflight
+
+export function isSyncConfigured(settings) {
+  return Boolean(
+    settings &&
+      settings.webAppUrl &&
+      settings.webAppUrl.trim().startsWith('https://script.google.com/') &&
+      settings.syncToken &&
+      settings.syncToken.trim().length >= 8
+  );
+}
+
+function normalizeWebAppUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (/\/dev(\?|$)/.test(trimmed)) {
+    throw new Error('URL ends in /dev (test deployment). Please use the production Web App URL ending in /exec.');
+  }
+  // Strip Chrome multi-account /u/0/ or /u/1/ segment if copied from address bar
+  return trimmed.replace(/\/macros\/u\/\d+\/s\//, '/macros/s/');
+}
+
+async function gasGet(webAppUrl, token, action) {
+  const base = normalizeWebAppUrl(webAppUrl);
+  const sep = base.includes('?') ? '&' : '?';
+  const url = `${base}${sep}action=${encodeURIComponent(action)}&token=${encodeURIComponent(token.trim())}`;
+  const res = await fetch(url, { method: 'GET', redirect: 'follow', credentials: 'omit' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from Apps Script Web App`);
+  const json = await res.json();
+  if (!json.ok) throw new Error(json.error || 'Apps Script returned an error');
+  return json;
+}
+
+/**
+ * Uses text/plain;charset=utf-8 so the browser skips CORS OPTIONS preflight
+ * (Google Apps Script Web Apps reject OPTIONS preflights).
+ */
+async function gasPost(webAppUrl, token, action, payload = {}) {
+  const base = normalizeWebAppUrl(webAppUrl);
+  const res = await fetch(base, {
+    method: 'POST',
+    redirect: 'follow',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ token: token.trim(), action, payload })
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from Apps Script Web App`);
+  const json = await res.json();
+  if (!json.ok) throw new Error(json.error || 'Apps Script returned an error');
+  return json;
+}
+
+export async function pingGoogleWorkspace(webAppUrl, token) {
+  return gasGet(webAppUrl, token, 'ping');
+}
+
+export async function pullFromGoogleWorkspace(webAppUrl, token) {
+  const res = await gasGet(webAppUrl, token, 'pull');
+  return res.data;
+}
+
+export async function pushStateToGoogleWorkspace(webAppUrl, token, state, { pushJournal = false } = {}) {
+  const payload = {
+    projects: state.projects,
+    tasks: state.tasks,
+    pantryItems: state.pantryItems,
+    periodicTasks: state.periodicTasks,
+    nags: state.nags,
+    flaggedEmails: state.flaggedEmails,
+    friends: state.friends,
+    completionsLog: state.completionsLog,
+    changeLog: state.changeLog,
+    attentionLog: state.attentionLog,
+    ideaBins: state.ideaBins,
+    routedBlocks: state.routedBlocks,
+    journalText: state.journalText,
+    pushJournal
+  };
+  return gasPost(webAppUrl, token, 'push_state', payload);
+}
+
+export async function createRemoteProjectDoc(webAppUrl, token, params) {
+  const res = await gasPost(webAppUrl, token, 'create_project_doc', params);
+  return res.project;
+}
+
+export async function updateRemoteDocTab(webAppUrl, token, { docId, projectId, tabName, text }) {
+  return gasPost(webAppUrl, token, 'update_doc_tab', { docId, projectId, tabName, text });
+}
+
+export async function updateRemoteCalendarDri(webAppUrl, token, { eventId, dropoffDri, pickupDri }) {
+  return gasPost(webAppUrl, token, 'update_calendar_dri', { eventId, dropoffDri, pickupDri });
+}
+
+export async function runRemoteScraperAndPull(webAppUrl, token) {
+  return gasPost(webAppUrl, token, 'run_scraper', {});
+}

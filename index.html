@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#2563eb" />
+  <title>ProjTodo — Project Portfolio & Daily Cockpit</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="brand-btn" class="brand" title="Go to Today Overview">
+          <img src="./assets/icon.svg" alt="" class="brand-icon" width="26" height="26" />
+          <span class="brand-name">ProjTodo</span>
+          <span class="brand-pill" id="sim-date-pill" title="Click to toggle Demo Date (2026-06-12) vs Live Date">2026.06.12</span>
+        </button>
+
+        <nav class="main-nav" aria-label="Primary Views">
+          <button class="nav-btn active" data-view="today" aria-current="page">
+            <span class="nav-ico">☀</span><span>Today</span>
+          </button>
+          <button class="nav-btn" data-view="treemap">
+            <span class="nav-ico">▦</span><span>Treemap</span>
+          </button>
+          <button class="nav-btn" data-view="projects">
+            <span class="nav-ico">☰</span><span>Projects</span>
+          </button>
+          <button class="nav-btn" data-view="journal">
+            <span class="nav-ico">✎</span><span>Journal &amp; Bins</span>
+            <span class="badge-dot" id="bins-badge" hidden>0</span>
+          </button>
+          <button class="nav-btn" data-view="sync">
+            <span class="nav-ico">☁</span><span>COTS Sync</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div id="active-timers-bar" class="timers-strip" aria-live="polite"></div>
+
+        <button id="btn-sync-now" class="btn btn-ghost btn-sm" title="Google Workspace Sync Status (Click to Pull/Sync)">
+          <span id="sync-status-dot">○</span>
+          <span id="sync-status-label">Local</span>
+        </button>
+
+        <button id="btn-quick-capture" class="btn btn-primary" title="Quick Capture (N or Alt+Shift+Space)">
+          <span>+ Capture</span>
+          <kbd>N</kbd>
+        </button>
+
+        <button id="btn-new-project" class="btn btn-secondary" title="Clone 4-Tab Project Doc Template">
+          <span>+ Doc</span>
+        </button>
+
+        <div class="undo-group">
+          <button id="btn-undo" class="btn btn-ghost icon-btn" title="Undo last action (Ctrl+Z)" disabled>↶</button>
+          <button id="btn-timemachine" class="btn btn-ghost" title="1-Hour Coalesced Undo History">
+            <span>History</span>
+            <span class="pill-count" id="history-batch-count">0</span>
+          </button>
+        </div>
+
+        <button id="btn-theme" class="btn btn-ghost icon-btn" title="Toggle Light/Dark Theme" aria-label="Toggle Theme">◐</button>
+      </div>
+    </header>
+
+    <!-- Main View Container -->
+    <main id="main-content" class="main-content" tabindex="-1"></main>
+
+    <!-- Toast Notifications -->
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  </div>
+
+  <!-- Quick Capture Dialog -->
+  <dialog id="dlg-capture" class="modal modal-capture" aria-labelledby="dlg-capture-title">
+    <form method="dialog" id="capture-form" class="modal-surface">
+      <div class="modal-header">
+        <div>
+          <h2 id="dlg-capture-title">Quick Capture</h2>
+          <p class="muted small">Jot down a thought, task, low grocery, or routed note and jump straight back.</p>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-capture" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <label class="sr-only" for="capture-input">Capture text</label>
+        <input
+          id="capture-input"
+          type="text"
+          class="capture-input"
+          autocomplete="off"
+          placeholder="e.g. Print lid v2 #3d-enclosure 10m @async:180m  |  low yogurt  |  Call Alex #friends"
+        />
+
+        <div id="capture-preview" class="capture-preview"></div>
+
+        <div class="capture-hints">
+          <span><code>#tag</code> route to project/bin</span>
+          <span><code>15m</code> active time</span>
+          <span><code>@parallel</code> or <code>@async:240m</code></span>
+          <span><code>!high</code> priority</span>
+          <span><code>low milk</code> pantry flag</span>
+          <span><code>/new Name</code> new 4-tab doc</span>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <label class="inline-check">
+          <input type="checkbox" id="capture-to-journal" checked />
+          <span>Also append timestamped line to <strong>Journal_Inbox.gdoc</strong></span>
+        </label>
+        <div class="footer-actions">
+          <button type="button" class="btn btn-ghost" data-close-dialog="dlg-capture">Cancel</button>
+          <button type="submit" class="btn btn-primary">Capture &amp; Return <kbd>Enter</kbd></button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Project Detail / 4-Tab Doc Workbench Dialog -->
+  <dialog id="dlg-project" class="modal modal-workbench" aria-labelledby="dlg-project-title">
+    <div class="modal-surface workbench-surface" id="project-workbench-body"></div>
+  </dialog>
+
+  <!-- New Project (4-Tab Template Cloner) Dialog -->
+  <dialog id="dlg-new-project" class="modal" aria-labelledby="dlg-new-project-title">
+    <form id="new-project-form" class="modal-surface">
+      <div class="modal-header">
+        <div>
+          <h2 id="dlg-new-project-title">New Project (Clone 4-Tab Doc Template)</h2>
+          <p class="muted small">Clones <code>Project_Template.gdoc</code> with native <strong>Summary · Milestones · Log · Research</strong> tabs.</p>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-new-project" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <label class="field">
+          <span>Project Title</span>
+          <input id="np-title" type="text" required placeholder="e.g. Backyard Greenhouse Automation" />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Category / Domain</span>
+            <select id="np-category">
+              <option value="Hardware">Hardware</option>
+              <option value="Home">Home</option>
+              <option value="Work">Work</option>
+              <option value="Travel">Travel</option>
+              <option value="Family">Family</option>
+              <option value="Learning">Learning</option>
+              <option value="Personal">Personal</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Primary Tag (auto-routing)</span>
+            <input id="np-tag" type="text" placeholder="e.g. greenhouse" />
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>Target Due Date (optional)</span>
+            <input id="np-due" type="date" />
+          </label>
+          <label class="field">
+            <span>Initial Priority</span>
+            <select id="np-priority">
+              <option value="0.5">Normal</option>
+              <option value="0.8">High</option>
+              <option value="0.95">Critical</option>
+              <option value="0.25">Someday / Idea</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>One-Line Summary</span>
+          <textarea id="np-summary" rows="2" placeholder="What is the goal or spark behind this project?"></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <span class="muted small">Creates Drive property <code>projTodoId</code> + Sheets row</span>
+        <div class="footer-actions">
+          <button type="button" class="btn btn-ghost" data-close-dialog="dlg-new-project">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create 4-Tab Project Doc</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 1-Hour Coalesced Undo Time Machine Dialog -->
+  <dialog id="dlg-timemachine" class="modal modal-wide" aria-labelledby="dlg-tm-title">
+    <div class="modal-surface">
+      <div class="modal-header">
+        <div>
+          <h2 id="dlg-tm-title">Undo Time Machine (1-Hour Coalesced Batches)</h2>
+          <p class="muted small">Edits within the same hour coalesce into clean reversible deltas while preserving size-weighted recency.</p>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-timemachine" aria-label="Close">✕</button>
+      </div>
+      <div id="timemachine-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" id="btn-force-coalesce" class="btn btn-secondary">Coalesce Current Hour Now</button>
+        <button type="button" class="btn btn-primary" data-close-dialog="dlg-timemachine">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-nav" aria-label="Mobile Navigation">
+    <button class="mnav-btn active" data-view="today"><span>☀</span><small>Today</small></button>
+    <button class="mnav-btn" data-view="treemap"><span>▦</span><small>Treemap</small></button>
+    <button class="mnav-btn" data-view="projects"><span>☰</span><small>Projects</small></button>
+    <button class="mnav-btn" data-view="journal"><span>✎</span><small>Journal</small></button>
+    <button class="mnav-btn" data-view="sync"><span>☁</span><small>Sync</small></button>
+  </nav>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

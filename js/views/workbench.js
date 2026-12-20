@@ -1,0 +1,218 @@
+// 4-Tab Project Doc Workbench Modal (Summary | Milestones | Log | Research + Metrics)
+
+import { CATEGORY_COLORS, computeProjectMetrics, computeTextDiffMagnitude } from '../scoring.js';
+import { esc, formatDuration, formatShortDate } from '../ui.js';
+
+let activeTab = 'Summary';
+
+export function renderProjectWorkbench(container, projectId, ctx) {
+  const { state, refNowMs } = ctx;
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) return;
+
+  const metrics = computeProjectMetrics(project, state, refNowMs, state.settings.scorePreset);
+  const tasks = state.tasks.filter((t) => t.projectId === project.id);
+  const history = state.changeLog
+    .filter((c) => c.projectId === project.id && !c.revertedAt)
+    .slice()
+    .reverse();
+
+  const tabNames = ['Summary', 'Milestones', 'Log', 'Research', 'Metrics & Links'];
+  if (!tabNames.includes(activeTab)) activeTab = 'Summary';
+
+  const isDocTab = ['Summary', 'Milestones', 'Log', 'Research'].includes(activeTab);
+  const tabContent = isDocTab ? project.tabs?.[activeTab] || '' : '';
+
+  container.innerHTML = `
+    <div class="modal-header">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="badge" style="background:${CATEGORY_COLORS[project.category] || '#2563eb'};color:#fff;border:none">${esc(project.category)}</span>
+          <h2 id="dlg-project-title" style="margin:0">${esc(project.title)}</h2>
+          <span class="muted small"><code>#${esc(project.primaryTag)}</code> · ${esc(project.id)}</span>
+        </div>
+        <div class="toolbar-group" style="margin-top:6px">
+          <span class="badge badge-accent">Score ${Math.round(metrics.score * 100)}</span>
+          <span class="badge">wAge ${metrics.weightedAgeDays}d</span>
+          <span class="badge">${metrics.percentComplete}% done</span>
+          <span class="badge">${metrics.docChars} chars</span>
+          <a href="${esc(project.docUrl || '#')}" target="_blank" rel="noopener" class="btn btn-xs btn-secondary">Open in Google Docs ↗</a>
+        </div>
+      </div>
+      <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-project" aria-label="Close">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="doc-tabs" role="tablist">
+        ${tabNames
+          .map(
+            (name) =>
+              `<button type="button" role="tab" class="doc-tab ${activeTab === name ? 'active' : ''}" data-wb-tab="${name}">${name}</button>`
+          )
+          .join('')}
+      </div>
+
+      ${
+        isDocTab
+          ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <span class="muted small">Editing native Google Doc tab <strong>${activeTab}</strong> — saving runs Snapshot Diff to update size-weighted recency &amp; 1-hr Undo.</span>
+              <span id="wb-live-diff" class="badge">No unsaved changes</span>
+            </div>
+            <textarea id="wb-editor" class="doc-editor">${esc(tabContent)}</textarea>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+              <button type="button" id="wb-save-tab" class="btn btn-primary btn-sm">Save Tab &amp; Compute Snapshot Diff</button>
+            </div>
+
+            ${
+              activeTab === 'Milestones'
+                ? `
+                  <hr style="border:none;border-top:1px solid var(--border);margin:16px 0" />
+                  <div class="card-header" style="margin-bottom:8px">
+                    <h3 class="card-title">Actionable Steps (Synced with Milestones Tab)</h3>
+                  </div>
+                  <div class="row-list" style="margin-bottom:10px">
+                    ${tasks
+                      .map(
+                        (t) => `
+                          <div class="step-row ${t.status === 'done' ? 'done' : ''}">
+                            <div class="row-main">
+                              <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} data-wb-task="${t.id}" />
+                              <span>${esc(t.title)}</span>
+                            </div>
+                            <div class="toolbar-group">
+                              <span class="badge">${t.activeMin || 15}m</span>
+                              ${
+                                t.executionMode === 'async_trigger'
+                                  ? `<button type="button" class="btn btn-xs btn-primary" data-wb-timer="${t.id}">▶ Async (${formatDuration(t.passiveMin)})</button>`
+                                  : t.executionMode === 'parallel_human'
+                                  ? `<span class="badge badge-cyan">Parallel</span>`
+                                  : ''
+                              }
+                            </div>
+                          </div>
+                        `
+                      )
+                      .join('')}
+                  </div>
+                  <form id="wb-add-step-form" style="display:flex;flex-wrap:wrap;gap:6px">
+                    <input type="text" id="wb-step-title" class="input" style="flex:2;min-width:200px" placeholder="Add step..." required />
+                    <input type="number" id="wb-step-min" class="input" style="width:76px" value="15" min="1" title="Active minutes" />
+                    <select id="wb-step-mode" class="select">
+                      <option value="focused">Focused</option>
+                      <option value="parallel_human">Parallel OK</option>
+                      <option value="async_trigger">Async Kick-off (e.g. 3D Print)</option>
+                    </select>
+                    <input type="number" id="wb-step-passive" class="input" style="width:86px" value="120" min="0" title="Passive unattended minutes (for Async)" />
+                    <button type="submit" class="btn btn-sm btn-secondary">+ Add Step</button>
+                  </form>
+                `
+                : ''
+            }
+          `
+          : `
+            <div class="field-row" style="margin-bottom:14px">
+              <div class="card">
+                <h3 class="card-title" style="margin-bottom:8px">Bubble-Up Signal Breakdown</h3>
+                <div class="row-list small">
+                  <div class="row-item"><span>Due Date Urgency</span><strong>${Math.round(metrics.urgency * 100)}% (${formatShortDate(metrics.earliestDueIso, refNowMs)})</strong></div>
+                  <div class="row-item"><span>Manual Priority + Boost</span><strong>${Math.round(metrics.manual * 100)}%</strong></div>
+                  <div class="row-item"><span>Attention (Opens &amp; Dwell)</span><strong>${Math.round(metrics.attention * 100)}%</strong></div>
+                  <div class="row-item"><span>Size-Weighted Recency</span><strong>${Math.round(metrics.recency * 100)}% (wAge ${metrics.weightedAgeDays}d)</strong></div>
+                  <div class="row-item"><span>Touches (30d / 1y)</span><strong>${metrics.touches30d} / ${metrics.touches365d}</strong></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3 class="card-title" style="margin-bottom:8px">Linked Google Workspace COTS Artifacts</h3>
+                <div class="row-list small">
+                  ${(project.links || [])
+                    .map(
+                      (lk) => `
+                        <div class="row-item">
+                          <span><span class="badge badge-accent">${esc(lk.type)}</span> ${esc(lk.label)}</span>
+                          <a href="${esc(lk.url)}" target="_blank" rel="noopener" class="btn btn-xs btn-ghost">Open ↗</a>
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3 class="card-title" style="margin-bottom:8px">Size-Weighted Change History (${history.length} events)</h3>
+              <div class="row-list small">
+                ${
+                  history.length === 0
+                    ? `<div class="muted">No recorded edits yet.</div>`
+                    : history
+                        .slice(0, 10)
+                        .map(
+                          (h) => `
+                            <div class="row-item">
+                              <span>${esc(h.summary)}</span>
+                              <span class="badge">w=${h.changeWeight} · ${h.timestamp.slice(0, 10)}</span>
+                            </div>
+                          `
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+          `
+      }
+    </div>
+  `;
+
+  container.querySelectorAll('[data-close-dialog]').forEach((btn) =>
+    btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDialog)?.close())
+  );
+
+  container.querySelectorAll('[data-wb-tab]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      activeTab = btn.dataset.wbTab;
+      renderProjectWorkbench(container, projectId, ctx);
+    })
+  );
+
+  const editor = container.querySelector('#wb-editor');
+  const diffBadge = container.querySelector('#wb-live-diff');
+  if (editor && diffBadge) {
+    editor.addEventListener('input', () => {
+      const diff = computeTextDiffMagnitude(tabContent, editor.value);
+      diffBadge.textContent =
+        diff.deltaAbs === 0
+          ? 'No unsaved changes'
+          : `Δ ${diff.deltaAbs} chars · Weight +${diff.weight}`;
+      diffBadge.className = diff.deltaAbs > 0 ? 'badge badge-success' : 'badge';
+    });
+
+    container.querySelector('#wb-save-tab')?.addEventListener('click', () => {
+      ctx.saveProjectTab(projectId, activeTab, editor.value);
+      renderProjectWorkbench(container, projectId, ctx);
+    });
+  }
+
+  container.querySelectorAll('[data-wb-task]').forEach((cb) =>
+    cb.addEventListener('change', () => {
+      ctx.toggleTaskDone(cb.dataset.wbTask);
+      renderProjectWorkbench(container, projectId, ctx);
+    })
+  );
+
+  container.querySelectorAll('[data-wb-timer]').forEach((btn) =>
+    btn.addEventListener('click', () => ctx.startAsyncTimer(btn.dataset.wbTimer))
+  );
+
+  container.querySelector('#wb-add-step-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const title = container.querySelector('#wb-step-title').value.trim();
+    if (!title) return;
+    const activeMin = Number(container.querySelector('#wb-step-min').value) || 15;
+    const executionMode = container.querySelector('#wb-step-mode').value;
+    const passiveMin = executionMode === 'async_trigger' ? Number(container.querySelector('#wb-step-passive').value) || 60 : 0;
+    ctx.addProjectStep(projectId, { title, activeMin, executionMode, passiveMin });
+    renderProjectWorkbench(container, projectId, ctx);
+  });
+}

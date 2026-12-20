@@ -1,0 +1,43 @@
+{
+  "name": "ProjTodo — Conceptual Project & Daily Cockpit",
+  "short_name": "ProjTodo",
+  "description": "Local-first, Docs-first project portfolio, treemap overview, and daily command center backed by Google Workspace.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f141c",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "./index.html",
+    "method": "GET",
+    "params": {
+      "title": "capture_title",
+      "text": "capture_text",
+      "url": "capture_url"
+    }
+  },
+  "shortcuts": [
+    {
+      "name": "Quick Capture",
+      "short_name": "Capture",
+      "url": "./index.html?action=capture"
+    },
+    {
+      "name": "Today Overview",
+      "short_name": "Today",
+      "url": "./index.html?view=today"
+    },
+    {
+      "name": "Portfolio Treemap",
+      "short_name": "Treemap",
+      "url": "./index.html?view=treemap"
+    }
+  ]
+}
