@@ -617,6 +617,15 @@ export function renderTodayView(container, ctx) {
   container.querySelector('#btn-toggle-add-periodic')?.addEventListener('click', () => {
     showAddPeriodicForm = !showAddPeriodicForm;
     renderTodayView(container, ctx);
+    if (showAddPeriodicForm) {
+      requestAnimationFrame(() => {
+        const first = container.querySelector('#per-title');
+        if (first) {
+          first.focus();
+          first.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      });
+    }
   });
 
   container.querySelector('#per-mode')?.addEventListener('change', (e) => {
@@ -691,6 +700,15 @@ export function renderTodayView(container, ctx) {
   container.querySelector('#btn-toggle-add-friend')?.addEventListener('click', () => {
     showAddFriendForm = !showAddFriendForm;
     renderTodayView(container, ctx);
+    if (showAddFriendForm) {
+      requestAnimationFrame(() => {
+        const first = container.querySelector('#fr-name');
+        if (first) {
+          first.focus();
+          first.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      });
+    }
   });
 
   container.querySelector('#add-friend-form')?.addEventListener('submit', (e) => {

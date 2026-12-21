@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#2563eb" />
   <title>ProjTodo — Project Portfolio & Daily Cockpit</title>
   <link rel="manifest" href="./manifest.webmanifest" />
@@ -17,6 +17,7 @@
         <button id="brand-btn" class="brand" title="Go to Today Overview">
           <img src="./assets/icon.svg" alt="" class="brand-icon" width="26" height="26" />
           <span class="brand-name">ProjTodo</span>
+          <span class="version-tag" id="app-version-pill" title="Current app build version">v0.5.1</span>
           <span class="brand-pill" id="sim-date-pill" title="Click to toggle Demo Date (2026-06-12) vs Live Date">2026.06.12</span>
         </button>
 
@@ -71,6 +72,15 @@
 
     <!-- Main View Container -->
     <main id="main-content" class="main-content" tabindex="-1"></main>
+
+    <!-- Mobile Bottom Navigation (Pinned inside 100dvh flex shell so it is always visible on phones) -->
+    <nav class="mobile-nav" aria-label="Mobile Navigation">
+      <button class="mnav-btn active" data-view="today"><span>☀</span><small>Today</small></button>
+      <button class="mnav-btn" data-view="treemap"><span>▦</span><small>Treemap</small></button>
+      <button class="mnav-btn" data-view="projects"><span>☰</span><small>Projects</small></button>
+      <button class="mnav-btn" data-view="journal"><span>✎</span><small>Journal</small></button>
+      <button class="mnav-btn" data-view="sync"><span>☁</span><small>Sync</small></button>
+    </nav>
 
     <!-- Toast Notifications -->
     <div id="toast-region" class="toast-region" aria-live="polite"></div>
@@ -230,15 +240,6 @@
       </div>
     </div>
   </dialog>
-
-  <!-- Mobile Bottom Navigation -->
-  <nav class="mobile-nav" aria-label="Mobile Navigation">
-    <button class="mnav-btn active" data-view="today"><span>☀</span><small>Today</small></button>
-    <button class="mnav-btn" data-view="treemap"><span>▦</span><small>Treemap</small></button>
-    <button class="mnav-btn" data-view="projects"><span>☰</span><small>Projects</small></button>
-    <button class="mnav-btn" data-view="journal"><span>✎</span><small>Journal</small></button>
-    <button class="mnav-btn" data-view="sync"><span>☁</span><small>Sync</small></button>
-  </nav>
 
   <script type="module" src="./js/app.js"></script>
 </body>

@@ -21,7 +21,7 @@ import { parseQuickCapture, routeCrossDocLines, runJournalRouter } from './route
 import { computeNextPeriodicDue } from './schedule.js';
 import { computeTextDiffMagnitude, WEIGHT_PRESETS } from './scoring.js';
 import { createSeedState, DEMO_REF_ISO } from './seed.js';
-import { esc } from './ui.js';
+import { APP_VERSION, esc } from './ui.js';
 import {
   recordMutation,
   revertHourlyBatch,
@@ -113,6 +113,9 @@ async function persistAndRender(toastMsg = null, { skipAutoPush = false, pushJou
 
 function renderChrome() {
   document.documentElement.dataset.theme = state.settings.theme || 'dark';
+
+  const versionPill = document.getElementById('app-version-pill');
+  if (versionPill) versionPill.textContent = APP_VERSION;
 
   const pill = document.getElementById('sim-date-pill');
   pill.textContent = state.settings.useDemoDate ? '2026.06.12 (Demo)' : new Date().toISOString().slice(0, 10);
@@ -1104,6 +1107,20 @@ const ctx = {
     state.settings.webAppUrl = savedUrl;
     state.settings.syncToken = savedToken;
     await persistAndRender('Reset to 2026-06-12 demo dataset', { skipAutoPush: true });
+  },
+
+  async forceRefreshApp() {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch {}
+    window.location.reload();
   }
 };
 
@@ -1482,6 +1499,7 @@ function setupGlobalEvents() {
   document.getElementById('btn-new-project').addEventListener('click', () => {
     document.getElementById('new-project-form').reset();
     npDlg.showModal();
+    requestAnimationFrame(() => document.getElementById('np-title')?.focus());
   });
   document.getElementById('new-project-form').addEventListener('submit', async (e) => {
     e.preventDefault();

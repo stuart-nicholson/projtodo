@@ -2,7 +2,7 @@
 
 import { exportAsPortableJson, exportProjectsCsv } from '../db.js';
 import { isSyncConfigured } from '../googleSync.js';
-import { esc } from '../ui.js';
+import { APP_VERSION, esc, SW_CACHE_VERSION } from '../ui.js';
 
 let showToken = false;
 
@@ -207,9 +207,11 @@ export function renderSyncView(container, ctx) {
 
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">📊 Local IndexedDB Telemetry</h2>
+            <h2 class="card-title">📊 Local IndexedDB Telemetry &amp; Build</h2>
+            <button id="btn-force-refresh" class="btn btn-xs btn-secondary" title="Clear Service Worker cache and reload latest version">🔄 Force Update</button>
           </div>
           <div class="row-list small">
+            <div class="row-item"><span>App Version / SW Cache</span><strong><code>${APP_VERSION}</code> · <code>${SW_CACHE_VERSION}</code></strong></div>
             <div class="row-item"><span>Projects (4-Tab Docs)</span><strong>${state.projects.length}</strong></div>
             <div class="row-item"><span>Actionable Steps</span><strong>${state.tasks.length}</strong></div>
             <div class="row-item"><span>Pantry Staples / Periodic Tasks</span><strong>${state.pantryItems.length} / ${state.periodicTasks.length}</strong></div>
@@ -237,6 +239,8 @@ export function renderSyncView(container, ctx) {
       ctx.resetDemoState();
     }
   });
+
+  container.querySelector('#btn-force-refresh')?.addEventListener('click', () => ctx.forceRefreshApp());
 
   container.querySelector('#btn-toggle-token')?.addEventListener('click', () => {
     showToken = !showToken;

@@ -1,4 +1,7 @@
-// Shared safe DOM & formatting helpers
+// Shared safe DOM, version metadata & formatting helpers
+
+export const APP_VERSION = 'v0.5.1';
+export const SW_CACHE_VERSION = 'projtodo-v6';
 
 export function esc(str) {
   if (str === null || str === undefined) return '';

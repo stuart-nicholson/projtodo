@@ -1,4 +1,4 @@
-const CACHE_NAME = 'projtodo-v5';
+const CACHE_NAME = 'projtodo-v6';
 const ASSETS = [
   './',
   './index.html',
