@@ -55,9 +55,10 @@ Then open **http://localhost:8080** in Chrome (or install it as a PWA on Chrome 
    - **Who has access:** `Anyone` *(all requests are authenticated against your secret `SYNC_TOKEN`)*
    - Copy the Web App URL (ending in `/exec`).
 6. Run **`installTriggers`** once from the Apps Script toolbar to enable 10-minute background Doc scraping, Journal routing, and Kids Calendar companion before-end reminders.
-7. Open ProjTodo → **☁ COTS Sync**, paste your Web App URL + `SYNC_TOKEN`, click **Save Connection**, then **1. Test Connection (Ping)**!
-   - Click **↑ Push Local State → Google Sheets** to seed your live Sheet with demo data, or **↓ Pull from Google** to load your live Drive Docs & Calendar events.
-8. *(Optional — Multi-Inbox GTD Emails)*: Deploy [`apps-script/GmailCollector.gs`](./apps-script/GmailCollector.gs) in each Gmail account (Personal, Work) sharing write access to `ProjTodo_Master`.
-9. *(Optional — Install on Android)*: Push this static folder to a GitHub repository and enable **GitHub Pages** (HTTPS), then open the URL in Chrome on Android → **Install app**.
+7. *(Phase 4 — Bidirectional Google Tasks for Groceries & Project Checklists)*: In the Apps Script editor left sidebar, click **Services (+) → Google Tasks API → Add**, then redeploy (**Deploy → Manage deployments → Edit → Version: New version**). Now `LOW` Pantry items sync two-way with **`ProjTodo Groceries`** in Google Tasks (and Google Assistant voice add!).
+8. Open ProjTodo → **☁ COTS Sync**, paste your Web App URL + `SYNC_TOKEN`, click **Save Connection**, then **1. Test Connection (Ping)**!
+   - Click **↑ Push Local State → Google Sheets** to seed your live Sheet (uses multi-device **Row-Level LWW Merge + Additive Logs**), **↓ Pull from Google** to load live Docs/Calendar, **☑ Sync Google Tasks (Groceries)** for two-way shopping lists, or **📱 Phone QR Setup** to pair your Android phone in one scan.
+9. *(Optional — Multi-Inbox GTD Emails)*: Deploy [`apps-script/GmailCollector.gs`](./apps-script/GmailCollector.gs) in each Gmail account (Personal, Work) sharing Editor access to `ProjTodo_Master` and run `installCollectorTrigger()`.
+10. *(Optional — Install on Android)*: Push this static folder to GitHub Pages or drop it on Netlify Drop (HTTPS), scan the QR code from **☁ COTS Sync → 📱 Phone QR Setup**, and tap **⋮ → Install app**.
 
 > **Security Note:** Never commit your Web App URL or `SYNC_TOKEN` to a git repository—enter them only inside the browser's **COTS Sync** tab (persisted locally in IndexedDB).

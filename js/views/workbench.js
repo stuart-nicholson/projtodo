@@ -56,7 +56,7 @@ export function renderProjectWorkbench(container, projectId, ctx) {
         isDocTab
           ? `
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-              <span class="muted small">Editing native Google Doc tab <strong>${activeTab}</strong> — saving runs Snapshot Diff to update size-weighted recency &amp; 1-hr Undo.</span>
+              <span class="muted small">Editing native Google Doc tab <strong>${activeTab}</strong> — saving computes Snapshot Diff &amp; cross-routes any <code>&gt;&gt; #tag: note</code> lines.</span>
               <span id="wb-live-diff" class="badge">No unsaved changes</span>
             </div>
             <textarea id="wb-editor" class="doc-editor">${esc(tabContent)}</textarea>
@@ -70,6 +70,9 @@ export function renderProjectWorkbench(container, projectId, ctx) {
                   <hr style="border:none;border-top:1px solid var(--border);margin:16px 0" />
                   <div class="card-header" style="margin-bottom:8px">
                     <h3 class="card-title">Actionable Steps (Synced with Milestones Tab)</h3>
+                    <button type="button" id="wb-sync-tasks" class="btn btn-xs btn-secondary" title="Export &amp; sync this project's checklist bidirectionally with Google Tasks">
+                      ☑ Sync to Google Tasks
+                    </button>
                   </div>
                   <div class="row-list" style="margin-bottom:10px">
                     ${tasks
@@ -125,18 +128,33 @@ export function renderProjectWorkbench(container, projectId, ctx) {
 
               <div class="card">
                 <h3 class="card-title" style="margin-bottom:8px">Linked Google Workspace COTS Artifacts</h3>
-                <div class="row-list small">
+                <div class="row-list small" style="margin-bottom:10px">
                   ${(project.links || [])
                     .map(
-                      (lk) => `
+                      (lk, idx) => `
                         <div class="row-item">
                           <span><span class="badge badge-accent">${esc(lk.type)}</span> ${esc(lk.label)}</span>
-                          <a href="${esc(lk.url)}" target="_blank" rel="noopener" class="btn btn-xs btn-ghost">Open ↗</a>
+                          <div class="toolbar-group">
+                            <a href="${esc(lk.url)}" target="_blank" rel="noopener" class="btn btn-xs btn-ghost">Open ↗</a>
+                            <button type="button" class="btn btn-xs btn-ghost" data-wb-del-link="${idx}" title="Remove link">✕</button>
+                          </div>
                         </div>
                       `
                     )
                     .join('')}
                 </div>
+                <form id="wb-add-link-form" style="display:flex;flex-wrap:wrap;gap:6px">
+                  <select id="wb-link-type" class="select">
+                    <option value="gdoc">gDoc</option>
+                    <option value="gsheet">gSheet</option>
+                    <option value="gslide">gSlide</option>
+                    <option value="gmail">Gmail</option>
+                    <option value="web">Web</option>
+                  </select>
+                  <input type="text" id="wb-link-label" class="input" style="flex:1;min-width:120px" placeholder="Label..." required />
+                  <input type="url" id="wb-link-url" class="input" style="flex:2;min-width:160px" placeholder="https://docs.google.com/..." required />
+                  <button type="submit" class="btn btn-xs btn-secondary">+ Link</button>
+                </form>
               </div>
             </div>
 
@@ -215,4 +233,25 @@ export function renderProjectWorkbench(container, projectId, ctx) {
     ctx.addProjectStep(projectId, { title, activeMin, executionMode, passiveMin });
     renderProjectWorkbench(container, projectId, ctx);
   });
+
+  container.querySelector('#wb-sync-tasks')?.addEventListener('click', () => {
+    ctx.syncProjectToGoogleTasks(projectId);
+  });
+
+  container.querySelector('#wb-add-link-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const type = container.querySelector('#wb-link-type').value;
+    const label = container.querySelector('#wb-link-label').value.trim();
+    const url = container.querySelector('#wb-link-url').value.trim();
+    if (!label || !url) return;
+    ctx.addProjectLink(projectId, { type, label, url });
+    renderProjectWorkbench(container, projectId, ctx);
+  });
+
+  container.querySelectorAll('[data-wb-del-link]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      ctx.removeProjectLink(projectId, Number(btn.dataset.wbDelLink));
+      renderProjectWorkbench(container, projectId, ctx);
+    })
+  );
 }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'projtodo-v4';
+const CACHE_NAME = 'projtodo-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -13,6 +13,7 @@ const ASSETS = [
   './js/scoring.js',
   './js/undo.js',
   './js/router.js',
+  './js/schedule.js',
   './js/seed.js',
   './js/ui.js',
   './js/views/today.js',

@@ -40,6 +40,37 @@ export function parseQuickCapture(rawInput, state) {
     return { kind: 'pantry_low', itemName, existing };
   }
 
+  // 2b. Quick Nag: "nag Send TY note"
+  const nagMatch = text.match(/^nag\s+(.+)$/i);
+  if (nagMatch) {
+    return { kind: 'nag', title: nagMatch[1].trim() };
+  }
+
+  // 2c. Quick Friend: "friend Taylor every 45d"
+  const friendMatch = text.match(/^friend\s+(.+)$/i);
+  if (friendMatch) {
+    const rest = friendMatch[1].trim();
+    const cadMatch = rest.match(/\bevery\s+(\d+)\s*d(?:ays?)?\b/i);
+    const targetCadenceDays = cadMatch ? Number(cadMatch[1]) : 60;
+    const name = rest.replace(/\bevery\s+\d+\s*d(?:ays?)?\b/gi, '').trim();
+    return { kind: 'friend', name: name || 'New Friend', targetCadenceDays };
+  }
+
+  // 2d. Quick Periodic: "periodic Pay HOA every 30d lead 5d"
+  const perMatch = text.match(/^periodic\s+(.+)$/i);
+  if (perMatch) {
+    const rest = perMatch[1].trim();
+    const cadMatch = rest.match(/\bevery\s+(\d+)\s*d(?:ays?)?\b/i);
+    const leadMatch = rest.match(/\blead\s+(\d+)\s*d(?:ays?)?\b/i);
+    const cadenceDays = cadMatch ? Number(cadMatch[1]) : 30;
+    const leadWindowDays = leadMatch ? Number(leadMatch[1]) : 3;
+    const title = rest
+      .replace(/\bevery\s+\d+\s*d(?:ays?)?\b/gi, '')
+      .replace(/\blead\s+\d+\s*d(?:ays?)?\b/gi, '')
+      .trim();
+    return { kind: 'periodic', title: title || 'Periodic Task', cadenceDays, leadWindowDays };
+  }
+
   // 3. Extract tags, duration, parallel/async flags, priority
   const tags = [...text.matchAll(/#([\w-]+)/g)].map((m) => m[1].toLowerCase());
 
@@ -309,4 +340,41 @@ export function runJournalRouter(state, { mode = 'stamp', refDateIso } = {}) {
   }
 
   return summary;
+}
+
+/**
+ * Extracts foreign `>> #tag: note` lines from a Project Doc tab and routes them to the target Project Doc's Log tab.
+ */
+export function routeCrossDocLines(state, sourceProjectId, tabName, { refDateIso } = {}) {
+  const srcProj = state.projects.find((p) => p.id === sourceProjectId);
+  if (!srcProj || !srcProj.tabs?.[tabName]) return 0;
+
+  const lines = srcProj.tabs[tabName].split(/\r?\n/);
+  const dateStamp = (refDateIso || new Date().toISOString()).slice(0, 10);
+  let routedCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/✓\s*\[→/.test(line)) continue;
+    const match = line.match(/^\s*>>\s*#([\w-]+)\s*:?\s*(.+)$/);
+    if (!match) continue;
+    const tag = match[1].toLowerCase();
+    const note = match[2].trim();
+    if (!note) continue;
+
+    const target = state.projects.find(
+      (p) => p.id !== sourceProjectId && (p.primaryTag?.toLowerCase() === tag || (p.tags || []).map((t) => t.toLowerCase()).includes(tag))
+    );
+    if (target) {
+      const oldLog = target.tabs.Log || '';
+      target.tabs.Log = `${oldLog}\n\n--- ${dateStamp} (cross-routed from ${srcProj.title}) ---\n${note}`.trim();
+      lines[i] = `${line}  ✓ [→ ${target.title}]`;
+      routedCount++;
+    }
+  }
+
+  if (routedCount > 0) {
+    srcProj.tabs[tabName] = lines.join('\n');
+  }
+  return routedCount;
 }

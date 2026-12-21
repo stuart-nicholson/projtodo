@@ -101,7 +101,8 @@ function getCollection(state, entityType) {
     pantry: state.pantryItems,
     calendar: state.calendarEvents,
     friend: state.friends,
-    periodic: state.periodicTasks
+    periodic: state.periodicTasks,
+    nag: state.nags
   };
   return map[entityType] || null;
 }

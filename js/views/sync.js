@@ -109,6 +109,9 @@ export function renderSyncView(container, ctx) {
             <button id="btn-gas-scrape" class="btn btn-secondary" ${!configured || busy ? 'disabled' : ''}>
               ⚡ Run Remote Doc Scraper &amp; Journal Router
             </button>
+            <button id="btn-gas-tasks" class="btn btn-secondary" ${!configured || busy ? 'disabled' : ''} title="Two-way sync Low Groceries with Google Tasks ('ProjTodo Groceries')">
+              ☑ Sync Google Tasks (Groceries)
+            </button>
             <button id="btn-gas-qr" class="btn btn-secondary" ${!configured ? 'disabled' : ''} title="Generate a local QR code to pair your Android phone in one scan">
               📱 Phone QR Setup
             </button>
@@ -120,6 +123,9 @@ export function renderSyncView(container, ctx) {
                   <div class="row-item">
                     <span>Connected Sheet: <strong>${esc(meta.sheetName)}</strong></span>
                     <div class="toolbar-group">
+                      <span class="badge ${meta.tasksApiEnabled ? 'badge-success' : 'badge-warn'}">
+                        ${meta.tasksApiEnabled ? '☑ Tasks API Active' : 'Tasks API: Enable in Services (+)'}
+                      </span>
                       ${meta.journalDocUrl ? `<a href="${esc(meta.journalDocUrl)}" target="_blank" rel="noopener" class="btn btn-xs btn-ghost">Journal Doc ↗</a>` : ''}
                       ${meta.templateDocUrl ? `<a href="${esc(meta.templateDocUrl)}" target="_blank" rel="noopener" class="btn btn-xs btn-ghost">Template Doc ↗</a>` : ''}
                     </div>
@@ -180,6 +186,27 @@ export function renderSyncView(container, ctx) {
 
         <section class="card">
           <div class="card-header">
+            <h2 class="card-title">☑ Phase 4: Google Tasks &amp; Multi-Inbox Gmail Setup</h2>
+            <span class="badge badge-success">Personal @gmail.com Ready</span>
+          </div>
+          <div class="row-list small">
+            <div class="row-item">
+              <div>
+                <strong>Bidirectional Groceries &amp; Project Checklists (Google Tasks API)</strong>
+                <div class="muted">In Apps Script left sidebar click <strong>Services (+) → Google Tasks API → Add</strong>, run <code>bootstrapWorkspace</code> once to migrate columns, then <strong>Deploy → Manage deployments → Edit → New version</strong>. Now LOW groceries sync two-way with Android Google Tasks &amp; Google Assistant voice add!</div>
+              </div>
+            </div>
+            <div class="row-item">
+              <div>
+                <strong>Multi-Inbox GTD Emails &amp; Friend Contact Auto-Detection</strong>
+                <div class="muted">Deploy <code>apps-script/GmailCollector.gs</code> in each Gmail account (Personal, Work) with Editor access to <code>ProjTodo_Master</code> and run <code>installCollectorTrigger()</code>.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
             <h2 class="card-title">📊 Local IndexedDB Telemetry</h2>
           </div>
           <div class="row-list small">
@@ -228,5 +255,6 @@ export function renderSyncView(container, ctx) {
   container.querySelector('#btn-gas-pull')?.addEventListener('click', () => ctx.pullGoogleData());
   container.querySelector('#btn-gas-push')?.addEventListener('click', () => ctx.pushGoogleData({ pushJournal: true }));
   container.querySelector('#btn-gas-scrape')?.addEventListener('click', () => ctx.runGoogleScraper());
+  container.querySelector('#btn-gas-tasks')?.addEventListener('click', () => ctx.syncGoogleTasks());
   container.querySelector('#btn-gas-qr')?.addEventListener('click', () => ctx.openPhonePairingQr());
 }

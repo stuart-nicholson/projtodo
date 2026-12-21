@@ -1,16 +1,25 @@
-// Today Command Center View (2026.06.12 Bento Dashboard)
+// Today Command Center View (2026.06.12 Bento Dashboard + Free-Gap Matcher + Full In-App CRUD)
 
+import { computeCalendarFreeGaps, describePeriodicRule } from '../schedule.js';
 import { CATEGORY_COLORS, computeProjectMetrics, daysBetween } from '../scoring.js';
 import { esc, formatDuration, subtractMinutesFromHHMM } from '../ui.js';
 
-let timeFilterMax = 15; // default quick-fit filter (minutes)
+let timeFilterMax = 'next_gap'; // 'next_gap' | 10 | 15 | 30 | 'async'
 let inboxFilter = 'All';
 let showAllPeriodic = false;
+let showAddPeriodicForm = false;
+let showAddFriendForm = false;
 
 export function renderTodayView(container, ctx) {
   const { state, refNowMs, refDateStr } = ctx;
 
-  // Compute project metrics for Today's focus treemap + quick-fit tasks
+  // Compute live free gaps between today's scheduled calendar events
+  const freeGaps = computeCalendarFreeGaps(state.calendarEvents, refNowMs);
+  const nextGap = freeGaps[0] || null;
+  const activeMaxMin =
+    timeFilterMax === 'next_gap' ? (nextGap ? nextGap.durationMin : 30) : Number(timeFilterMax);
+
+  // Compute project metrics for Today's focus treemap
   const scoredProjects = state.projects
     .map((p) => ({
       project: p,
@@ -41,7 +50,7 @@ export function renderTodayView(container, ctx) {
   const periodicView = state.periodicTasks
     .map((pt) => {
       const daysLeft = Math.round((Date.parse(pt.nextDueAt) - refNowMs) / 86400000);
-      const inLeadWindow = daysLeft <= pt.leadWindowDays;
+      const inLeadWindow = daysLeft <= (pt.leadWindowDays ?? 3);
       const rampClass = daysLeft <= 0 ? 'ramp-urgent' : daysLeft <= 2 ? 'ramp-amber' : 'ramp-calm';
       return { ...pt, daysLeft, inLeadWindow, rampClass };
     })
@@ -63,17 +72,18 @@ export function renderTodayView(container, ctx) {
     })
     .sort((a, b) => b.daysSince - a.daysSince);
 
-  // Quick-fit steps (short time pockets + kick-off async_trigger steps)
+  // Quick-fit steps (live free gap, short time pockets, or kick-off async_trigger steps)
   const quickFitTasks = state.tasks
     .filter((t) => t.status !== 'done')
     .filter((t) =>
       timeFilterMax === 'async'
         ? t.executionMode === 'async_trigger' || t.executionMode === 'parallel_human'
-        : (t.activeMin || 15) <= Number(timeFilterMax)
+        : (t.activeMin || 15) <= activeMaxMin
     )
     .slice(0, 6);
 
   const activeNags = state.nags.filter((n) => !n.done);
+  const todayIso = new Date(refNowMs).toISOString().slice(0, 10);
 
   container.innerHTML = `
     <div class="today-hero">
@@ -101,60 +111,85 @@ export function renderTodayView(container, ctx) {
             <span class="muted small">Selective alarms only when DRI = Me</span>
           </div>
           <div>
-            ${state.calendarEvents
-              .map((ev) => {
-                const isKids = ev.category === 'kids';
-                const missingDrop = isKids && ev.dropoffDri === 'Unassigned';
-                const missingPick = isKids && ev.pickupDri === 'Unassigned';
-                const hasMissing = missingDrop || missingPick;
-                const startAlarm =
-                  ev.dropoffDri === 'Me' && ev.remindBeforeStartMin > 0
-                    ? subtractMinutesFromHHMM(ev.startTime, ev.remindBeforeStartMin)
-                    : null;
-                const endAlarm =
-                  ev.pickupDri === 'Me' && ev.remindBeforeEndMin > 0
-                    ? subtractMinutesFromHHMM(ev.endTime, ev.remindBeforeEndMin)
-                    : null;
+            ${
+              state.calendarEvents.length === 0
+                ? `<div class="muted small">No upcoming events today — wide-open focus schedule!</div>`
+                : state.calendarEvents
+                    .map((ev) => {
+                      const isKids = ev.category === 'kids';
+                      const missingDrop = isKids && ev.dropoffDri === 'Unassigned';
+                      const missingPick = isKids && ev.pickupDri === 'Unassigned';
+                      const hasMissing = missingDrop || missingPick;
+                      const startAlarm =
+                        ev.dropoffDri === 'Me' && ev.remindBeforeStartMin > 0
+                          ? subtractMinutesFromHHMM(ev.startTime, ev.remindBeforeStartMin)
+                          : null;
+                      const endAlarm =
+                        ev.pickupDri === 'Me' && ev.remindBeforeEndMin > 0
+                          ? subtractMinutesFromHHMM(ev.endTime, ev.remindBeforeEndMin)
+                          : null;
 
-                return `
-                  <div class="schedule-item ${hasMissing ? 'missing-dri' : ''}">
-                    <div class="schedule-top">
-                      <div>
-                        <span class="schedule-time">${esc(ev.startTime)}–${esc(ev.endTime)}</span>
-                        <strong style="margin-left:8px">${esc(ev.title)}</strong>
-                        <span class="muted small" style="margin-left:6px">${esc(ev.location || '')}</span>
-                      </div>
-                      <div class="toolbar-group">
-                        ${startAlarm ? `<span class="badge badge-accent" title="Native Google Calendar before-start reminder">🔔 Start ${startAlarm} (-${ev.remindBeforeStartMin}m)</span>` : ''}
-                        ${endAlarm ? `<span class="badge badge-purple" title="Auto-synced Companion Calendar Event for before-end pickup reminder">🔔 End ${endAlarm} (-${ev.remindBeforeEndMin}m)</span>` : ''}
-                      </div>
-                    </div>
-                    ${
-                      isKids
-                        ? `<div class="dri-bar">
-                            <span>Dropoff DRI:</span>
-                            <button class="btn btn-xs ${missingDrop ? 'btn-danger' : 'btn-secondary'}" data-cycle-dri="${ev.id}:dropoffDri" title="Click to cycle DRI (Me / Partner / Unassigned)">
-                              ${missingDrop ? '⚠ UNASSIGNED — Click to Claim' : esc(ev.dropoffDri)}
-                            </button>
-                            <span style="margin-left:8px">Pickup DRI:</span>
-                            <button class="btn btn-xs ${missingPick ? 'btn-danger' : 'btn-secondary'}" data-cycle-dri="${ev.id}:pickupDri" title="Click to cycle DRI (Me / Partner / Unassigned)">
-                              ${missingPick ? '⚠ UNASSIGNED — Click to Claim' : esc(ev.pickupDri)}
-                            </button>
-                          </div>`
-                        : `<div class="muted small">Long / focused calendar block — free gaps around this event feed the Time-Slot Matcher below.</div>`
-                    }
-                  </div>
-                `;
-              })
-              .join('')}
+                      return `
+                        <div class="schedule-item ${hasMissing ? 'missing-dri' : ''}">
+                          <div class="schedule-top">
+                            <div>
+                              <span class="schedule-time">${esc(ev.startTime)}–${esc(ev.endTime)}</span>
+                              <strong style="margin-left:8px">${esc(ev.title)}</strong>
+                              <span class="muted small" style="margin-left:6px">${esc(ev.location || '')}</span>
+                            </div>
+                            <div class="toolbar-group">
+                              ${startAlarm ? `<span class="badge badge-accent" title="Native Google Calendar before-start reminder">🔔 Start ${startAlarm} (-${ev.remindBeforeStartMin}m)</span>` : ''}
+                              ${endAlarm ? `<span class="badge badge-purple" title="Auto-synced Companion Calendar Event for before-end pickup reminder">🔔 End ${endAlarm} (-${ev.remindBeforeEndMin}m)</span>` : ''}
+                            </div>
+                          </div>
+                          ${
+                            isKids
+                              ? `<div class="dri-bar">
+                                  <span>Dropoff DRI:</span>
+                                  <button class="btn btn-xs ${missingDrop ? 'btn-danger' : 'btn-secondary'}" data-cycle-dri="${ev.id}:dropoffDri" title="Click to cycle DRI (Me / Partner / Unassigned)">
+                                    ${missingDrop ? '⚠ UNASSIGNED — Click to Claim' : esc(ev.dropoffDri)}
+                                  </button>
+                                  <span style="margin-left:8px">Pickup DRI:</span>
+                                  <button class="btn btn-xs ${missingPick ? 'btn-danger' : 'btn-secondary'}" data-cycle-dri="${ev.id}:pickupDri" title="Click to cycle DRI (Me / Partner / Unassigned)">
+                                    ${missingPick ? '⚠ UNASSIGNED — Click to Claim' : esc(ev.pickupDri)}
+                                  </button>
+                                </div>`
+                              : `<div class="muted small">Scheduled focus block — free windows around this event feed the Time-Slot Matcher below.</div>`
+                          }
+                        </div>
+                      `;
+                    })
+                    .join('')
+            }
           </div>
+          ${
+            freeGaps.length > 0
+              ? `<div class="small muted" style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                  <strong>Open Windows:</strong>
+                  ${freeGaps
+                    .slice(0, 3)
+                    .map(
+                      (g) =>
+                        `<span class="badge badge-success">${g.startStr}–${g.endStr} (${formatDuration(g.durationMin)})</span>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
         </section>
 
         <!-- Time-Slot & Parallel Kick-Off Matcher -->
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">⚡ Fit Into Short Time Pockets &amp; Parallel Kick-Offs</h2>
+            <h2 class="card-title">⚡ Fit Into Free Windows &amp; Parallel Kick-Offs</h2>
             <div class="chip-group">
+              ${
+                nextGap
+                  ? `<button class="chip ${timeFilterMax === 'next_gap' ? 'active' : ''}" data-time-filter="next_gap" title="Next free calendar window: ${nextGap.startStr}–${nextGap.endStr} before ${esc(nextGap.beforeEventTitle)}">
+                      🗓 Next Gap (${formatDuration(nextGap.durationMin)})
+                    </button>`
+                  : ''
+              }
               ${[
                 { k: 10, lbl: '≤ 10m' },
                 { k: 15, lbl: '≤ 15m' },
@@ -168,6 +203,13 @@ export function renderTodayView(container, ctx) {
                 .join('')}
             </div>
           </div>
+          ${
+            timeFilterMax === 'next_gap' && nextGap
+              ? `<p class="muted small" style="margin:0 0 10px">
+                  Showing steps that fit into your next open gap: <strong>${nextGap.startStr}–${nextGap.endStr} (${formatDuration(nextGap.durationMin)})</strong> before <em>${esc(nextGap.beforeEventTitle)}</em>.
+                </p>`
+              : ''
+          }
           <div class="row-list">
             ${
               quickFitTasks.length === 0
@@ -253,7 +295,7 @@ export function renderTodayView(container, ctx) {
             <span class="muted small">Tap stocked → Low · Tap Low → Bought!</span>
           </div>
 
-          <div class="row-list" style="margin-bottom:12px">
+          <div class="row-list" style="margin-bottom:10px">
             ${activeNags
               .map(
                 (n) => `
@@ -262,7 +304,10 @@ export function renderTodayView(container, ctx) {
                       <input type="checkbox" data-toggle-nag="${n.id}" aria-label="Complete nag" />
                       <span>${esc(n.title)}</span>
                     </div>
-                    <span class="badge badge-warn">Nag</span>
+                    <div class="toolbar-group">
+                      <span class="badge badge-warn">Nag</span>
+                      <button class="btn btn-xs btn-ghost" data-delete-nag="${n.id}" title="Delete nag">✕</button>
+                    </div>
                   </div>
                 `
               )
@@ -272,13 +317,18 @@ export function renderTodayView(container, ctx) {
                 ? `<div class="row-item ramp-urgent">
                     <div class="row-main">
                       <span>🛍</span>
-                      <span><strong>Shopping List (Synced):</strong> ${esc(lowPantryNames.join(', '))}</span>
+                      <span><strong>Shopping List (Google Tasks Sync):</strong> ${esc(lowPantryNames.join(', '))}</span>
                     </div>
                     <span class="badge badge-danger">${lowPantryNames.length} Low</span>
                   </div>`
                 : ''
             }
           </div>
+
+          <form id="add-nag-form" style="display:flex;gap:6px;margin-bottom:12px">
+            <input type="text" id="new-nag-title" class="input" style="flex:1" placeholder="Add quick nag (e.g. Send TY card, Call plumber)..." />
+            <button type="submit" class="btn btn-sm btn-secondary">+ Nag</button>
+          </form>
 
           <div class="pantry-grid">
             ${pantryView
@@ -312,35 +362,83 @@ export function renderTodayView(container, ctx) {
         <section class="card">
           <div class="card-header">
             <h2 class="card-title">🔄 Periodic Tasks (Ambient Awareness)</h2>
-            <button class="btn btn-xs btn-ghost" id="btn-toggle-all-periodic">
-              ${showAllPeriodic ? 'Lead Window Only' : `Show All (${periodicView.length})`}
-            </button>
+            <div class="toolbar-group">
+              <button class="btn btn-xs btn-secondary" id="btn-toggle-add-periodic">
+                ${showAddPeriodicForm ? 'Cancel' : '+ Add'}
+              </button>
+              <button class="btn btn-xs btn-ghost" id="btn-toggle-all-periodic">
+                ${showAllPeriodic ? 'Lead Window Only' : `Show All (${periodicView.length})`}
+              </button>
+            </div>
           </div>
-          <div class="row-list">
-            ${visiblePeriodic
-              .map((pt) => {
-                const dueLabel =
-                  pt.daysLeft < 0
-                    ? `${Math.abs(pt.daysLeft)}d overdue`
-                    : pt.daysLeft === 0
-                    ? 'Due Today'
-                    : `${pt.daysLeft}d left`;
-                const badgeCls =
-                  pt.daysLeft <= 0 ? 'badge-danger' : pt.daysLeft <= 2 ? 'badge-warn' : '';
-                return `
-                  <div class="row-item ${pt.rampClass}">
-                    <div class="row-main">
-                      <button class="btn btn-xs btn-secondary" data-complete-periodic="${pt.id}" title="Log completion & advance next due date by ${pt.cadenceDays}d">✓</button>
-                      <div>
-                        <div class="row-title">${esc(pt.title)}</div>
-                        <div class="muted small">Every ${pt.cadenceDays}d · ${pt.leadWindowDays}d ambient lead</div>
-                      </div>
-                    </div>
-                    <span class="badge ${badgeCls}">${dueLabel}</span>
+
+          ${
+            showAddPeriodicForm
+              ? `<form id="add-periodic-form" class="form-grid" style="margin-bottom:12px;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
+                  <input type="text" id="per-title" class="input" required placeholder="Task title (e.g. Pay HOA, Change water filter)" />
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Recurrence Rule</span>
+                      <select id="per-mode" class="select">
+                        <option value="after_completion">Every N days (after completion)</option>
+                        <option value="weekly_day">Weekly on specific weekday</option>
+                        <option value="monthly_day">Monthly on specific day</option>
+                      </select>
+                    </label>
+                    <label class="field" id="per-param-wrap">
+                      <span id="per-param-label">Every N Days</span>
+                      <input type="number" id="per-param-val" class="input" value="30" min="1" max="365" />
+                    </label>
                   </div>
-                `;
-              })
-              .join('')}
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Ambient Lead Window (days before due)</span>
+                      <input type="number" id="per-lead" class="input" value="5" min="0" max="60" />
+                    </label>
+                    <label class="field">
+                      <span>Next Due Date</span>
+                      <input type="date" id="per-due" class="input" value="${todayIso}" required />
+                    </label>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end">
+                    <button type="submit" class="btn btn-sm btn-primary">Save Periodic Task</button>
+                  </div>
+                </form>`
+              : ''
+          }
+
+          <div class="row-list">
+            ${
+              visiblePeriodic.length === 0
+                ? `<div class="muted small">All clear inside your ambient lead windows! Click <strong>Show All</strong> to view upcoming items.</div>`
+                : visiblePeriodic
+                    .map((pt) => {
+                      const dueLabel =
+                        pt.daysLeft < 0
+                          ? `${Math.abs(pt.daysLeft)}d overdue`
+                          : pt.daysLeft === 0
+                          ? 'Due Today'
+                          : `${pt.daysLeft}d left`;
+                      const badgeCls =
+                        pt.daysLeft <= 0 ? 'badge-danger' : pt.daysLeft <= 2 ? 'badge-warn' : '';
+                      return `
+                        <div class="row-item ${pt.rampClass}">
+                          <div class="row-main">
+                            <button class="btn btn-xs btn-secondary" data-complete-periodic="${pt.id}" title="Log completion & advance next due date">✓</button>
+                            <div>
+                              <div class="row-title">${esc(pt.title)}</div>
+                              <div class="muted small">${esc(describePeriodicRule(pt))} · ${pt.leadWindowDays}d ambient lead</div>
+                            </div>
+                          </div>
+                          <div class="toolbar-group">
+                            <span class="badge ${badgeCls}">${dueLabel}</span>
+                            <button class="btn btn-xs btn-ghost" data-delete-periodic="${pt.id}" title="Remove periodic task">✕</button>
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join('')
+            }
           </div>
         </section>
 
@@ -389,8 +487,41 @@ export function renderTodayView(container, ctx) {
         <section class="card">
           <div class="card-header">
             <h2 class="card-title">👋 Check In With Friends (Oldest First)</h2>
-            <span class="muted small">Tracks last contact</span>
+            <button class="btn btn-xs btn-secondary" id="btn-toggle-add-friend">
+              ${showAddFriendForm ? 'Cancel' : '+ Add Friend'}
+            </button>
           </div>
+
+          ${
+            showAddFriendForm
+              ? `<form id="add-friend-form" class="form-grid" style="margin-bottom:12px;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Name</span>
+                      <input type="text" id="fr-name" class="input" required placeholder="e.g. Taylor C." />
+                    </label>
+                    <label class="field">
+                      <span>Target Cadence (days)</span>
+                      <input type="number" id="fr-cadence" class="input" value="60" min="7" max="365" />
+                    </label>
+                  </div>
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Email (optional — auto-detects sent mail)</span>
+                      <input type="email" id="fr-email" class="input" placeholder="taylor@example.com" />
+                    </label>
+                    <label class="field">
+                      <span>Note / Topic</span>
+                      <input type="text" id="fr-note" class="input" placeholder="Ask about new job / hiking trip" />
+                    </label>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end">
+                    <button type="submit" class="btn btn-sm btn-primary">Add Friend</button>
+                  </div>
+                </form>`
+              : ''
+          }
+
           <div class="row-list">
             ${friendsSorted
               .map((fr) => {
@@ -403,10 +534,13 @@ export function renderTodayView(container, ctx) {
                           <strong>${esc(fr.name)}</strong>
                           <span class="badge ${isOverdue ? 'badge-warn' : ''}" style="margin-left:6px">${fr.daysSince}d ago</span>
                         </div>
-                        <div class="muted small">${esc(fr.note || '')} · target ${fr.targetCadenceDays}d</div>
+                        <div class="muted small">${esc(fr.note || fr.email || '')} · target ${fr.targetCadenceDays}d</div>
                       </div>
                     </div>
-                    <button class="btn btn-xs btn-secondary" data-checkin-friend="${fr.id}">✓ Checked In</button>
+                    <div class="toolbar-group">
+                      <button class="btn btn-xs btn-secondary" data-checkin-friend="${fr.id}">✓ Checked In</button>
+                      <button class="btn btn-xs btn-ghost" data-delete-friend="${fr.id}" title="Remove friend">✕</button>
+                    </div>
                   </div>
                 `;
               })
@@ -435,7 +569,8 @@ export function renderTodayView(container, ctx) {
 
   container.querySelectorAll('[data-time-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
-      timeFilterMax = btn.dataset.timeFilter === 'async' ? 'async' : Number(btn.dataset.timeFilter);
+      const val = btn.dataset.timeFilter;
+      timeFilterMax = val === 'async' || val === 'next_gap' ? val : Number(val);
       renderTodayView(container, ctx);
     })
   );
@@ -452,18 +587,79 @@ export function renderTodayView(container, ctx) {
     cb.addEventListener('change', () => ctx.toggleNagDone(cb.dataset.toggleNag))
   );
 
+  container.querySelectorAll('[data-delete-nag]').forEach((btn) =>
+    btn.addEventListener('click', () => ctx.deleteNag(btn.dataset.deleteNag))
+  );
+
+  container.querySelector('#add-nag-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = container.querySelector('#new-nag-title');
+    const title = inp.value.trim();
+    if (!title) return;
+    ctx.addNag(title);
+    inp.value = '';
+  });
+
   container.querySelectorAll('[data-toggle-pantry]').forEach((btn) =>
     btn.addEventListener('click', () => ctx.togglePantryItem(btn.dataset.togglePantry))
   );
 
-  const addPantryForm = container.querySelector('#add-pantry-form');
-  addPantryForm?.addEventListener('submit', (e) => {
+  container.querySelector('#add-pantry-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const input = container.querySelector('#new-pantry-name');
     const name = input.value.trim();
     if (!name) return;
     ctx.addPantryItem(name, 'LOW');
     input.value = '';
+  });
+
+  // Periodic CRUD
+  container.querySelector('#btn-toggle-add-periodic')?.addEventListener('click', () => {
+    showAddPeriodicForm = !showAddPeriodicForm;
+    renderTodayView(container, ctx);
+  });
+
+  container.querySelector('#per-mode')?.addEventListener('change', (e) => {
+    const mode = e.target.value;
+    const lbl = container.querySelector('#per-param-label');
+    const inp = container.querySelector('#per-param-val');
+    if (mode === 'weekly_day') {
+      lbl.textContent = 'Weekday (0=Sun..6=Sat)';
+      inp.min = '0';
+      inp.max = '6';
+      inp.value = '2';
+    } else if (mode === 'monthly_day') {
+      lbl.textContent = 'Day of Month (1..31)';
+      inp.min = '1';
+      inp.max = '31';
+      inp.value = '1';
+    } else {
+      lbl.textContent = 'Every N Days';
+      inp.min = '1';
+      inp.max = '365';
+      inp.value = '30';
+    }
+  });
+
+  container.querySelector('#add-periodic-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const title = container.querySelector('#per-title').value.trim();
+    if (!title) return;
+    const recurMode = container.querySelector('#per-mode').value;
+    const paramVal = Number(container.querySelector('#per-param-val').value);
+    const leadWindowDays = Number(container.querySelector('#per-lead').value) || 3;
+    const nextDueAt = container.querySelector('#per-due').value || todayIso;
+
+    ctx.addPeriodicTask({
+      title,
+      recurMode,
+      cadenceDays: recurMode === 'after_completion' ? Math.max(1, paramVal) : recurMode === 'weekly_day' ? 7 : 30,
+      dayOfWeek: recurMode === 'weekly_day' ? Math.max(0, Math.min(6, paramVal)) : undefined,
+      dayOfMonth: recurMode === 'monthly_day' ? Math.max(1, Math.min(31, paramVal)) : undefined,
+      leadWindowDays,
+      nextDueAt
+    });
+    showAddPeriodicForm = false;
   });
 
   container.querySelector('#btn-toggle-all-periodic')?.addEventListener('click', () => {
@@ -475,6 +671,11 @@ export function renderTodayView(container, ctx) {
     btn.addEventListener('click', () => ctx.completePeriodicTask(btn.dataset.completePeriodic))
   );
 
+  container.querySelectorAll('[data-delete-periodic]').forEach((btn) =>
+    btn.addEventListener('click', () => ctx.deletePeriodicTask(btn.dataset.deletePeriodic))
+  );
+
+  // Emails
   container.querySelectorAll('[data-inbox-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
       inboxFilter = btn.dataset.inboxFilter;
@@ -486,7 +687,30 @@ export function renderTodayView(container, ctx) {
     btn.addEventListener('click', () => ctx.clearFlaggedEmail(btn.dataset.clearEmail))
   );
 
+  // Friends CRUD
+  container.querySelector('#btn-toggle-add-friend')?.addEventListener('click', () => {
+    showAddFriendForm = !showAddFriendForm;
+    renderTodayView(container, ctx);
+  });
+
+  container.querySelector('#add-friend-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = container.querySelector('#fr-name').value.trim();
+    if (!name) return;
+    ctx.addFriend({
+      name,
+      email: container.querySelector('#fr-email').value.trim(),
+      targetCadenceDays: Number(container.querySelector('#fr-cadence').value) || 60,
+      note: container.querySelector('#fr-note').value.trim()
+    });
+    showAddFriendForm = false;
+  });
+
   container.querySelectorAll('[data-checkin-friend]').forEach((btn) =>
     btn.addEventListener('click', () => ctx.checkInFriend(btn.dataset.checkinFriend))
+  );
+
+  container.querySelectorAll('[data-delete-friend]').forEach((btn) =>
+    btn.addEventListener('click', () => ctx.deleteFriend(btn.dataset.deleteFriend))
   );
 }

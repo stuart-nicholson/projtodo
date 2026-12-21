@@ -10,12 +10,15 @@ import {
   pullFromGoogleWorkspace,
   pushStateToGoogleWorkspace,
   runRemoteScraperAndPull,
+  syncRemoteGoogleTasks,
+  syncRemoteProjectToTasks,
   updateRemoteCalendarDri,
   updateRemoteDocTab
 } from './googleSync.js';
 import { rankBetween } from './lexorank.js';
 import { renderQrSvg } from './qrcode.js';
-import { parseQuickCapture, runJournalRouter } from './router.js';
+import { parseQuickCapture, routeCrossDocLines, runJournalRouter } from './router.js';
+import { computeNextPeriodicDue } from './schedule.js';
 import { computeTextDiffMagnitude, WEIGHT_PRESETS } from './scoring.js';
 import { createSeedState, DEMO_REF_ISO } from './seed.js';
 import { esc } from './ui.js';
@@ -51,6 +54,12 @@ function logSync(ok, message) {
     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   });
   if (syncStatus.logs.length > 20) syncStatus.logs.pop();
+}
+
+function recordTombstone(type, id) {
+  state.tombstones = state.tombstones || {};
+  state.tombstones[type] = state.tombstones[type] || {};
+  state.tombstones[type][id] = new Date().toISOString();
 }
 
 function getRefNowMs() {
@@ -94,6 +103,7 @@ function scheduleAutoPush(pushJournal = false) {
 }
 
 async function persistAndRender(toastMsg = null, { skipAutoPush = false, pushJournal = false } = {}) {
+  state.tombstones = state.tombstones || {};
   await saveState(state);
   renderChrome();
   renderCurrentView();
@@ -297,7 +307,8 @@ const ctx = {
       if (!silent) toast(`Push error: ${err.message}`);
     } finally {
       syncStatus.busy = false;
-      await saveState(state);
+      state.tombstones = state.tombstones || {};
+  await saveState(state);
       renderChrome();
       if (currentView === 'sync') renderCurrentView();
     }
@@ -309,14 +320,20 @@ const ctx = {
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
     try {
-      const res = await runRemoteScraperAndPull(state.settings.webAppUrl, state.settings.syncToken);
+      const res = await runRemoteScraperAndPull(state.settings.webAppUrl, state.settings.syncToken, {
+        journalMode: state.settings.journalRouteMode || 'stamp'
+      });
       if (res.data) applyPulledData(res.data);
       const s = res.scrapeRes || {};
       const r = res.routeRes || {};
-      logSync(
-        true,
-        `Remote scrape: ${s.updatedCount || 0}/${s.scanned || 0} docs diffed; routed ${r.routedProjects || 0} to docs, ${r.routedBins || 0} to bins`
-      );
+      const t = res.tasksRes || {};
+      const parts = [
+        `${s.updatedCount || 0}/${s.scanned || 0} docs diffed`,
+        `routed ${r.routedProjects || 0}→docs, ${r.routedBins || 0}→bins`
+      ];
+      if (s.crossRoutedCount) parts.push(`${s.crossRoutedCount} cross-doc >> routed`);
+      if (!t.skipped && t.listTitle) parts.push(`Tasks: +${t.pushedLow || 0} low, ${t.checkedOffFromStore || 0} bought`);
+      logSync(true, `Remote scrape: ${parts.join(' · ')}`);
       toast(`⚡ Remote scrape complete & synced!`);
     } catch (err) {
       logSync(false, `Remote scrape failed: ${err.message}`);
@@ -324,6 +341,55 @@ const ctx = {
     } finally {
       syncStatus.busy = false;
       await persistAndRender(null, { skipAutoPush: true });
+    }
+  },
+
+  async syncGoogleTasks() {
+    if (!isSyncConfigured(state.settings)) {
+      toast('Configure Path A Google Sync first');
+      return;
+    }
+    syncStatus.busy = true;
+    renderChrome();
+    if (currentView === 'sync') renderCurrentView();
+    try {
+      await pushStateToGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, state);
+      const res = await syncRemoteGoogleTasks(state.settings.webAppUrl, state.settings.syncToken);
+      if (res.data) applyPulledData(res.data);
+      const t = res.tasksRes || {};
+      logSync(
+        true,
+        `Google Tasks ("${t.listTitle}"): pushed ${t.pushedLow || 0} low, checked off ${t.checkedOffFromStore || 0} bought, imported ${t.importedVoiceItems || 0} new`
+      );
+      toast(`☑ Synced "${t.listTitle}" (${t.pushedLow || 0} low, ${t.checkedOffFromStore || 0} bought)`);
+    } catch (err) {
+      logSync(false, `Google Tasks sync failed: ${err.message}`);
+      toast(`Google Tasks: ${err.message}`);
+    } finally {
+      syncStatus.busy = false;
+      await persistAndRender(null, { skipAutoPush: true });
+    }
+  },
+
+  async syncProjectToGoogleTasks(projectId) {
+    if (!isSyncConfigured(state.settings)) {
+      toast('Connect Path A Google Sync in the COTS Sync tab to sync checklists to Google Tasks');
+      return;
+    }
+    try {
+      toast('Syncing project milestones with Google Tasks...');
+      await pushStateToGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, state);
+      const res = await syncRemoteProjectToTasks(state.settings.webAppUrl, state.settings.syncToken, projectId);
+      if (res.data) applyPulledData(res.data);
+      const r = res.res || {};
+      logSync(
+        true,
+        `Tasks list "${r.listTitle}": exported ${r.exported || 0}, completed ${r.completedFromRemote || 0}, imported ${r.importedNew || 0}`
+      );
+      await persistAndRender(`☑ Synced checklist with Google Tasks "${r.listTitle}"`, { skipAutoPush: true });
+    } catch (err) {
+      logSync(false, `Project Tasks sync failed: ${err.message}`);
+      toast(`Tasks sync error: ${err.message}`);
     }
   },
 
@@ -368,6 +434,10 @@ const ctx = {
     }
     const diff = computeTextDiffMagnitude(oldText, newText);
     proj.tabs[tabName] = newText;
+    proj.updatedAt = new Date().toISOString();
+
+    // Extract any foreign `>> #tag: note` lines to target project docs
+    const crossCount = routeCrossDocLines(state, projectId, tabName, { refDateIso: getRefIso() });
 
     recordMutation(state, {
       entityType: 'project',
@@ -375,12 +445,13 @@ const ctx = {
       projectId,
       field: `tab:${tabName}`,
       oldVal: oldText,
-      newVal: newText,
+      newVal: proj.tabs[tabName],
       changeWeight: Math.max(0.25, diff.weight),
       label: `Edited ${proj.title} [${tabName}] (Δ${diff.deltaAbs} chars)`,
       timestamp: getRefIso()
     });
-    persistAndRender(`Saved ${tabName} tab (Δ${diff.deltaAbs} chars, weight +${diff.weight})`);
+    const crossMsg = crossCount > 0 ? ` + cross-routed ${crossCount} >> note(s)` : '';
+    persistAndRender(`Saved ${tabName} tab (Δ${diff.deltaAbs} chars, weight +${diff.weight})${crossMsg}`);
 
     // Push directly into real Google Doc tab if connected!
     if (isSyncConfigured(state.settings) && proj.docId) {
@@ -388,11 +459,28 @@ const ctx = {
         docId: proj.docId,
         projectId: proj.id,
         tabName,
-        text: newText
+        text: proj.tabs[tabName]
       })
         .then(() => logSync(true, `Synced [${tabName}] tab to Google Doc "${proj.title}"`))
         .catch((err) => logSync(false, `Doc tab push failed: ${err.message}`));
     }
+  },
+
+  addProjectLink(projectId, { type, label, url }) {
+    const proj = state.projects.find((p) => p.id === projectId);
+    if (!proj) return;
+    proj.links = proj.links || [];
+    proj.links.push({ type, label, url });
+    proj.updatedAt = new Date().toISOString();
+    persistAndRender(`Linked ${type}: ${label}`);
+  },
+
+  removeProjectLink(projectId, idx) {
+    const proj = state.projects.find((p) => p.id === projectId);
+    if (!proj || !proj.links) return;
+    proj.links.splice(idx, 1);
+    proj.updatedAt = new Date().toISOString();
+    persistAndRender('Removed linked artifact');
   },
 
   addProjectStep(projectId, { title, activeMin, executionMode, passiveMin }) {
@@ -409,7 +497,8 @@ const ctx = {
       passiveMin: executionMode === 'async_trigger' ? passiveMin : 0,
       executionMode,
       dueAt: null,
-      lexorank: maxRank + 1000
+      lexorank: maxRank + 1000,
+      updatedAt: new Date().toISOString()
     };
     state.tasks.push(newTask);
 
@@ -441,6 +530,7 @@ const ctx = {
     const oldStatus = task.status;
     const newStatus = oldStatus === 'done' ? 'todo' : 'done';
     task.status = newStatus;
+    task.updatedAt = new Date().toISOString();
 
     if (newStatus === 'done') {
       state.completionsLog.push({
@@ -527,10 +617,46 @@ const ctx = {
     }
   },
 
+  addNag(title) {
+    const nowIso = new Date().toISOString();
+    const nag = { id: `NAG_${Date.now()}`, title, done: false, createdAt: getRefIso(), updatedAt: nowIso };
+    state.nags.unshift(nag);
+    recordMutation(state, {
+      entityType: 'nag',
+      entityId: nag.id,
+      field: '__create__',
+      oldVal: null,
+      newVal: nag,
+      changeWeight: 0.25,
+      label: `Added nag "${title}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Added nag: ${title}`);
+  },
+
+  deleteNag(nagId) {
+    const idx = state.nags.findIndex((n) => n.id === nagId);
+    if (idx < 0) return;
+    const [removed] = state.nags.splice(idx, 1);
+    recordTombstone('nag', removed.id);
+    recordMutation(state, {
+      entityType: 'nag',
+      entityId: removed.id,
+      field: '__delete__',
+      oldVal: removed,
+      newVal: null,
+      changeWeight: 0,
+      label: `Deleted nag "${removed.title}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Removed nag`);
+  },
+
   toggleNagDone(nagId) {
     const nag = state.nags.find((n) => n.id === nagId);
     if (!nag) return;
     nag.done = !nag.done;
+    nag.updatedAt = new Date().toISOString();
     if (nag.done) {
       state.completionsLog.push({
         id: `CMP_${Date.now()}`,
@@ -553,6 +679,7 @@ const ctx = {
       item.medianCycleDays = Math.max(2, Math.round((item.medianCycleDays * 2 + daysSince) / 3));
       item.state = 'STOCKED';
       item.lastBoughtAt = getRefIso();
+      item.updatedAt = new Date().toISOString();
       state.completionsLog.push({
         id: `CMP_${Date.now()}`,
         itemId: item.id,
@@ -574,6 +701,7 @@ const ctx = {
       persistAndRender(`✓ Marked ${item.name} bought (cycle now ~${item.medianCycleDays}d)`);
     } else {
       item.state = 'LOW';
+      item.updatedAt = new Date().toISOString();
       recordMutation(state, {
         entityType: 'pantry',
         entityId: item.id,
@@ -601,7 +729,8 @@ const ctx = {
       category: 'Groceries',
       state: initialState,
       lastBoughtAt: new Date(getRefNowMs() - 7 * 86400000).toISOString(),
-      medianCycleDays: 7
+      medianCycleDays: 7,
+      updatedAt: new Date().toISOString()
     };
     state.pantryItems.push(item);
     recordMutation(state, {
@@ -617,13 +746,59 @@ const ctx = {
     persistAndRender(`🔴 Added ${name} to Low Groceries`);
   },
 
+  addPeriodicTask({ title, recurMode, cadenceDays, dayOfWeek, dayOfMonth, leadWindowDays, nextDueAt }) {
+    const nowIso = new Date().toISOString();
+    const pt = {
+      id: `PER_${Date.now()}`,
+      title,
+      recurMode: recurMode || 'after_completion',
+      cadenceDays: Number(cadenceDays) || 30,
+      dayOfWeek,
+      dayOfMonth,
+      leadWindowDays: Number(leadWindowDays) ?? 3,
+      nextDueAt: nextDueAt || computeNextPeriodicDue({ recurMode, cadenceDays, dayOfWeek, dayOfMonth }, getRefNowMs()),
+      lastCompletedAt: getRefIso(),
+      updatedAt: nowIso
+    };
+    state.periodicTasks.push(pt);
+    recordMutation(state, {
+      entityType: 'periodic',
+      entityId: pt.id,
+      field: '__create__',
+      oldVal: null,
+      newVal: pt,
+      changeWeight: 0.25,
+      label: `Added periodic task "${title}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Added periodic task: ${title}`);
+  },
+
+  deletePeriodicTask(perId) {
+    const idx = state.periodicTasks.findIndex((p) => p.id === perId);
+    if (idx < 0) return;
+    const [removed] = state.periodicTasks.splice(idx, 1);
+    recordTombstone('periodic', removed.id);
+    recordMutation(state, {
+      entityType: 'periodic',
+      entityId: removed.id,
+      field: '__delete__',
+      oldVal: removed,
+      newVal: null,
+      changeWeight: 0,
+      label: `Deleted periodic "${removed.title}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Removed periodic task: ${removed.title}`);
+  },
+
   completePeriodicTask(perId) {
     const pt = state.periodicTasks.find((p) => p.id === perId);
     if (!pt) return;
     const oldDue = pt.nextDueAt;
-    const nextMs = getRefNowMs() + pt.cadenceDays * 86400000;
     pt.lastCompletedAt = getRefIso();
-    pt.nextDueAt = new Date(nextMs).toISOString().slice(0, 10);
+    pt.nextDueAt = computeNextPeriodicDue(pt, getRefNowMs());
+    pt.updatedAt = new Date().toISOString();
 
     state.completionsLog.push({
       id: `CMP_${Date.now()}`,
@@ -650,7 +825,51 @@ const ctx = {
     const em = state.flaggedEmails.find((e) => e.id === emId);
     if (!em) return;
     em.done = true;
+    em.updatedAt = new Date().toISOString();
     persistAndRender(`Cleared GTD email: ${em.subject}`);
+  },
+
+  addFriend({ name, email, targetCadenceDays, note }) {
+    const nowIso = new Date().toISOString();
+    const fr = {
+      id: `FR_${Date.now()}`,
+      name,
+      email: email || '',
+      targetCadenceDays: Number(targetCadenceDays) || 60,
+      lastContactedAt: new Date(getRefNowMs() - (Number(targetCadenceDays) || 60) * 86400000).toISOString(),
+      note: note || '',
+      updatedAt: nowIso
+    };
+    state.friends.push(fr);
+    recordMutation(state, {
+      entityType: 'friend',
+      entityId: fr.id,
+      field: '__create__',
+      oldVal: null,
+      newVal: fr,
+      changeWeight: 0.25,
+      label: `Added friend "${name}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`👋 Added friend: ${name}`);
+  },
+
+  deleteFriend(friendId) {
+    const idx = state.friends.findIndex((f) => f.id === friendId);
+    if (idx < 0) return;
+    const [removed] = state.friends.splice(idx, 1);
+    recordTombstone('friend', removed.id);
+    recordMutation(state, {
+      entityType: 'friend',
+      entityId: removed.id,
+      field: '__delete__',
+      oldVal: removed,
+      newVal: null,
+      changeWeight: 0,
+      label: `Removed friend "${removed.name}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Removed ${removed.name} from Friends`);
   },
 
   checkInFriend(friendId) {
@@ -658,6 +877,7 @@ const ctx = {
     if (!fr) return;
     const oldDate = fr.lastContactedAt;
     fr.lastContactedAt = getRefIso();
+    fr.updatedAt = new Date().toISOString();
     state.completionsLog.push({
       id: `CMP_${Date.now()}`,
       itemId: fr.id,
@@ -696,6 +916,7 @@ const ctx = {
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
 
     const src = ordered[fromIdx].project;
+    src.updatedAt = new Date().toISOString();
     const preset = state.settings.scorePreset;
 
     if (preset === 'manual') {
@@ -747,6 +968,7 @@ const ctx = {
     if (targetIdx < 0 || targetIdx >= ordered.length) return;
 
     const src = ordered[idx].project;
+    src.updatedAt = new Date().toISOString();
     const preset = state.settings.scorePreset;
 
     if (preset === 'manual') {
@@ -869,6 +1091,7 @@ const ctx = {
       initialLog: logSeed
     });
     state.ideaBins.splice(idx, 1);
+    recordTombstone('bin', bin.id);
     await persistAndRender(`Cloned 4-Tab Project Doc for "${proj.title}"!`);
     ctx.openProject(proj.id);
   },
@@ -986,6 +1209,18 @@ function updateCapturePreview() {
     prev.innerHTML = `<span class="badge badge-danger">🛒 Flag Low Grocery: "${esc(parsed.itemName)}"</span>`;
     return;
   }
+  if (parsed.kind === 'nag') {
+    prev.innerHTML = `<span class="badge badge-warn">🔔 Add Quick Nag: "${esc(parsed.title)}"</span>`;
+    return;
+  }
+  if (parsed.kind === 'friend') {
+    prev.innerHTML = `<span class="badge badge-cyan">👋 Add Friend: "${esc(parsed.name)}" (every ${parsed.targetCadenceDays}d)</span>`;
+    return;
+  }
+  if (parsed.kind === 'periodic') {
+    prev.innerHTML = `<span class="badge badge-accent">🔄 Add Periodic: "${esc(parsed.title)}" (every ${parsed.cadenceDays}d, lead ${parsed.leadWindowDays}d)</span>`;
+    return;
+  }
 
   const pills = [];
   if (parsed.matchedProject) {
@@ -1030,6 +1265,26 @@ async function handleQuickCaptureSubmit(e) {
 
   if (parsed.kind === 'pantry_low') {
     ctx.addPantryItem(parsed.itemName, 'LOW');
+    document.getElementById('dlg-capture').close();
+    return;
+  }
+  if (parsed.kind === 'nag') {
+    ctx.addNag(parsed.title);
+    document.getElementById('dlg-capture').close();
+    return;
+  }
+  if (parsed.kind === 'friend') {
+    ctx.addFriend({ name: parsed.name, targetCadenceDays: parsed.targetCadenceDays, email: '', note: '' });
+    document.getElementById('dlg-capture').close();
+    return;
+  }
+  if (parsed.kind === 'periodic') {
+    ctx.addPeriodicTask({
+      title: parsed.title,
+      recurMode: 'after_completion',
+      cadenceDays: parsed.cadenceDays,
+      leadWindowDays: parsed.leadWindowDays
+    });
     document.getElementById('dlg-capture').close();
     return;
   }
@@ -1348,6 +1603,7 @@ async function init() {
     logSync(true, 'Paired via QR code / pairing link (URL hash scrubbed)');
   }
 
+  state.tombstones = state.tombstones || {};
   await saveState(state);
 
   const params = new URLSearchParams(window.location.search);

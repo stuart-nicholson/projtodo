@@ -72,6 +72,7 @@ export async function pushStateToGoogleWorkspace(webAppUrl, token, state, { push
     attentionLog: state.attentionLog,
     ideaBins: state.ideaBins,
     routedBlocks: state.routedBlocks,
+    tombstones: state.tombstones || {},
     journalText: state.journalText,
     pushJournal
   };
@@ -91,8 +92,16 @@ export async function updateRemoteCalendarDri(webAppUrl, token, { eventId, dropo
   return gasPost(webAppUrl, token, 'update_calendar_dri', { eventId, dropoffDri, pickupDri });
 }
 
-export async function runRemoteScraperAndPull(webAppUrl, token) {
-  return gasPost(webAppUrl, token, 'run_scraper', {});
+export async function runRemoteScraperAndPull(webAppUrl, token, { journalMode } = {}) {
+  return gasPost(webAppUrl, token, 'run_scraper', { journalMode });
+}
+
+export async function syncRemoteGoogleTasks(webAppUrl, token) {
+  return gasPost(webAppUrl, token, 'sync_google_tasks', {});
+}
+
+export async function syncRemoteProjectToTasks(webAppUrl, token, projectId) {
+  return gasPost(webAppUrl, token, 'sync_project_to_tasks', { projectId });
 }
 
 /**

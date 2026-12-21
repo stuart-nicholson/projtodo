@@ -1,64 +1,64 @@
 /**
- * ProjTodo — Google Apps Script Backend & Web App Bridge (Code.gs) — Path A
+ * ProjTodo — Google Apps Script Backend & Web App Bridge (Code.gs) — Phase 3B & 4
  *
- * Zero Google Cloud Console / OAuth verification required!
- * Runs inside your own Google Account as:
- *   1. 1-Click Workspace Bootstrapper (`bootstrapWorkspace`)
- *   2. Scheduled 10-min Background Scraper, Snapshot Differ, Journal Router & Calendar End-Reminder Sync
- *   3. Authenticated Web App JSON API (`doGet` / `doPost`) for the Chrome & Android PWA
+ * Capabilities:
+ *  1. 1-Click Workspace Bootstrapper & Schema Migrator (`bootstrapWorkspace`)
+ *  2. Multi-Device Row-Level LWW Merge + Additive Logs (`applyPushState`)
+ *  3. Bidirectional Google Tasks ChecklistProvider (`syncGoogleTasksChecklists`, `syncProjectMilestonesToTasks`)
+ *     -> Enable Advanced Service: Apps Script left sidebar -> Services (+) -> Google Tasks API
+ *  4. Per-Tab Snapshot-Diff Doc Scraper + Cross-Doc `>> #tag` Router (`scrapeModifiedProjectDocs`)
+ *  5. Heading-Section & Bullet-Preserving Journal Tag Router with Stamp & Archive modes (`routeJournalInbox`)
+ *  6. Kids Calendar DRI Analyzer & Companion Before-End Pickup Reminder Sync (`syncKidsCalendarEndReminders`)
  *
- * QUICK SETUP (~5 MINUTES):
- *   1. Create a blank Google Sheet named `ProjTodo_Master` in Google Drive (e.g., inside a `ProjTodo` folder).
- *   2. Open Extensions -> Apps Script, delete any default code, and paste this entire file.
- *   3. Save (Ctrl+S), choose `bootstrapWorkspace` in the toolbar dropdown, and click Run.
- *      - Authorize permissions when prompted.
- *      - Open Execution Log at the bottom to copy your generated `SYNC_TOKEN` and open your new `Project_Template` Doc
- *        to add the 4 native Google Docs tabs: Summary, Milestones, Log, Research.
- *   4. Click Deploy -> New deployment -> Type: Web app:
- *      - Execute as: Me
- *      - Who has access: Anyone  (protected by your 32-char SYNC_TOKEN!)
- *      - Copy the Web App URL (ends in /exec).
- *   5. Run `installTriggers` once from the toolbar to enable 10-minute background scraping.
- *   6. Paste the Web App URL + SYNC_TOKEN into ProjTodo's "COTS Sync" tab!
+ * UPGRADING FROM EARLIER VERSION:
+ *  1. Paste this file over Code.gs and Save.
+ *  2. (Optional for Groceries/Checklists) Click Services (+) -> add "Google Tasks API".
+ *  3. Run `bootstrapWorkspace` once (safely adds any new columns without erasing existing rows!).
+ *  4. Click Deploy -> Manage deployments -> Edit (pencil) -> Version: "New version" -> Deploy.
  */
 
 const DEFAULTS = {
   FAMILY_CALENDAR_ID: 'primary',
   JOURNAL_MODE: 'stamp', // 'stamp' | 'archive'
   DEFAULT_PICKUP_LEAD_MIN: 15,
-  CALENDAR_LOOKAHEAD_HOURS: 48
+  CALENDAR_LOOKAHEAD_HOURS: 48,
+  GROCERIES_TASKLIST_TITLE: 'ProjTodo Groceries'
 };
 
 const SHEET_SCHEMAS = {
   Projects: [
     'id', 'title', 'category', 'primaryTag', 'tagsJson', 'status',
-    'priority', 'manualBoost', 'dueAt', 'lexorank', 'docId', 'docUrl', 'linksJson', 'createdAt'
+    'priority', 'manualBoost', 'dueAt', 'lexorank', 'docId', 'docUrl', 'linksJson', 'createdAt', 'updatedAt', 'deletedAt'
   ],
   Tasks: [
     'id', 'projectId', 'title', 'status', 'activeMin', 'passiveMin',
-    'executionMode', 'dueAt', 'lexorank'
+    'executionMode', 'dueAt', 'lexorank', 'externalTaskId', 'updatedAt', 'deletedAt'
   ],
-  Pantry_Items: ['id', 'name', 'category', 'state', 'lastBoughtAt', 'medianCycleDays'],
-  Periodic_Tasks: ['id', 'title', 'cadenceDays', 'leadWindowDays', 'nextDueAt', 'lastCompletedAt'],
-  Nags: ['id', 'title', 'done', 'createdAt'],
-  Flagged_Emails: ['id', 'account', 'from', 'subject', 'receivedAt', 'url', 'done'],
-  Friends: ['id', 'name', 'email', 'targetCadenceDays', 'lastContactedAt', 'note'],
+  Pantry_Items: [
+    'id', 'name', 'category', 'state', 'lastBoughtAt', 'medianCycleDays', 'externalTaskId', 'updatedAt', 'deletedAt'
+  ],
+  Periodic_Tasks: [
+    'id', 'title', 'recurMode', 'dayOfWeek', 'dayOfMonth', 'cadenceDays',
+    'leadWindowDays', 'nextDueAt', 'lastCompletedAt', 'updatedAt', 'deletedAt'
+  ],
+  Nags: ['id', 'title', 'done', 'createdAt', 'updatedAt', 'deletedAt'],
+  Flagged_Emails: ['id', 'account', 'from', 'subject', 'receivedAt', 'url', 'done', 'updatedAt'],
+  Friends: ['id', 'name', 'email', 'targetCadenceDays', 'lastContactedAt', 'note', 'updatedAt', 'deletedAt'],
   Completions_Log: ['id', 'itemId', 'itemTitle', 'projectId', 'category', 'completedAt', 'source'],
   Change_Log: ['id', 'batchId', 'projectId', 'entityId', 'timestamp', 'changeWeight', 'summary', 'revertedAt'],
   Attention_Log: ['id', 'projectId', 'openedAt', 'dwellSec'],
-  Idea_Bins: ['id', 'tag', 'suggestedCategory', 'snippetsJson'],
+  Idea_Bins: ['id', 'tag', 'suggestedCategory', 'snippetsJson', 'updatedAt', 'deletedAt'],
   Routed_Blocks: ['hash', 'source', 'targetProjectId', 'targetTitle', 'targetTab', 'routedAt']
 };
 
 // ============================================================================
-// 1. ONE-CLICK WORKSPACE BOOTSTRAPPER
+// 1. ONE-CLICK WORKSPACE BOOTSTRAPPER & NON-DESTRUCTIVE SCHEMA MIGRATOR
 // ============================================================================
 
 function bootstrapWorkspace() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const props = PropertiesService.getScriptProperties();
 
-  // Create or find parent folder next to this spreadsheet
   const ssFile = DriveApp.getFileById(ss.getId());
   const parents = ssFile.getParents();
   const rootFolder = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
@@ -67,7 +67,6 @@ function bootstrapWorkspace() {
   const templatesFolder = getOrCreateSubfolder(rootFolder, '_Templates');
   const snapshotsFolder = getOrCreateSubfolder(rootFolder, '.snapshots');
 
-  // Create Project_Template doc if missing
   let templateDocId = props.getProperty('TEMPLATE_DOC_ID');
   if (!templateDocId || !fileExists(templateDocId)) {
     const existing = templatesFolder.getFilesByName('Project_Template');
@@ -83,13 +82,11 @@ function bootstrapWorkspace() {
       body.appendParagraph('');
       body.appendParagraph('{{SUMMARY}}');
       doc.saveAndClose();
-      const f = DriveApp.getFileById(doc.getId());
-      f.moveTo(templatesFolder);
+      DriveApp.getFileById(doc.getId()).moveTo(templatesFolder);
       templateDocId = doc.getId();
     }
   }
 
-  // Create Journal_Inbox doc if missing
   let journalDocId = props.getProperty('JOURNAL_DOC_ID');
   if (!journalDocId || !fileExists(journalDocId)) {
     const existing = rootFolder.getFilesByName('Journal_Inbox');
@@ -102,32 +99,38 @@ function bootstrapWorkspace() {
       doc.getBody().appendParagraph('');
       doc.getBody().appendParagraph('Write chronological thoughts here with #project-tag or ## Heading #tag #research');
       doc.saveAndClose();
-      const f = DriveApp.getFileById(doc.getId());
-      f.moveTo(rootFolder);
+      DriveApp.getFileById(doc.getId()).moveTo(rootFolder);
       journalDocId = doc.getId();
     }
   }
 
-  // Ensure every canonical tab exists with exact headers
+  // Create or safely migrate every canonical tab header (preserves existing rows!)
   Object.keys(SHEET_SCHEMAS).forEach((tabName) => {
     let sheet = ss.getSheetByName(tabName);
+    const desiredHeaders = SHEET_SCHEMAS[tabName];
     if (!sheet) {
       sheet = ss.insertSheet(tabName);
-    }
-    const headers = SHEET_SCHEMAS[tabName];
-    if (sheet.getLastRow() === 0) {
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, desiredHeaders.length).setValues([desiredHeaders]);
       sheet.setFrozenRows(1);
+      return;
+    }
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, desiredHeaders.length).setValues([desiredHeaders]);
+      sheet.setFrozenRows(1);
+    } else {
+      const existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+      const missing = desiredHeaders.filter((h) => existingHeaders.indexOf(h) === -1);
+      if (missing.length > 0) {
+        sheet.getRange(1, existingHeaders.length + 1, 1, missing.length).setValues([missing]);
+      }
     }
   });
 
-  // Remove empty default Sheet1 if other tabs exist
   const defaultSheet = ss.getSheetByName('Sheet1');
   if (defaultSheet && ss.getSheets().length > 1 && defaultSheet.getLastRow() === 0) {
     ss.deleteSheet(defaultSheet);
   }
 
-  // Generate high-entropy SYNC_TOKEN if missing
   let syncToken = props.getProperty('SYNC_TOKEN');
   if (!syncToken) {
     syncToken =
@@ -147,18 +150,12 @@ function bootstrapWorkspace() {
   });
 
   Logger.log('====================================================');
-  Logger.log('ProjTodo Workspace Bootstrapped Successfully!');
+  Logger.log('ProjTodo Workspace Ready & Schema Migrated!');
   Logger.log('Master Sheet ID:    ' + ss.getId());
   Logger.log('SYNC_TOKEN:         ' + syncToken);
+  Logger.log('Google Tasks API:   ' + (isTasksApiEnabled() ? 'ENABLED' : 'Not enabled yet (Services + -> Google Tasks API)'));
   Logger.log('Project_Template:   https://docs.google.com/document/d/' + templateDocId + '/edit');
   Logger.log('Journal_Inbox:      https://docs.google.com/document/d/' + journalDocId + '/edit');
-  Logger.log('Projects Folder:    https://drive.google.com/drive/folders/' + projectsFolder.getId());
-  Logger.log('----------------------------------------------------');
-  Logger.log('NEXT STEPS:');
-  Logger.log('1) Open Project_Template above and add 4 Google Docs tabs named: Summary, Milestones, Log, Research');
-  Logger.log('2) Click Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone)');
-  Logger.log('3) Copy the Web App URL and SYNC_TOKEN into ProjTodo -> COTS Sync tab!');
-  Logger.log('4) Run installTriggers() once to start 10-minute background scraping.');
   Logger.log('====================================================');
 }
 
@@ -178,6 +175,9 @@ function runScheduledSync() {
   scrapeModifiedProjectDocs();
   routeJournalInbox();
   syncKidsCalendarEndReminders();
+  if (isTasksApiEnabled()) {
+    syncGoogleTasksChecklists();
+  }
 }
 
 // ============================================================================
@@ -199,6 +199,7 @@ function doGet(e) {
         ok: true,
         sheetName: ss.getName(),
         sheetId: ss.getId(),
+        tasksApiEnabled: isTasksApiEnabled(),
         lastScrapeIso: props.getProperty('LAST_SCRAPE_ISO') || null,
         journalDocUrl: props.getProperty('JOURNAL_DOC_ID')
           ? 'https://docs.google.com/document/d/' + props.getProperty('JOURNAL_DOC_ID') + '/edit'
@@ -233,8 +234,8 @@ function doPost(e) {
     const payload = body.payload || {};
 
     if (action === 'push_state') {
-      applyPushState(payload);
-      return jsonResponse({ ok: true, syncedAt: new Date().toISOString() });
+      const mergeStats = applyPushStateLww(payload);
+      return jsonResponse({ ok: true, mergeStats, syncedAt: new Date().toISOString() });
     }
 
     if (action === 'create_project_doc') {
@@ -262,14 +263,38 @@ function doPost(e) {
 
     if (action === 'run_scraper') {
       const scrapeRes = scrapeModifiedProjectDocs();
-      const routeRes = routeJournalInbox();
+      const routeRes = routeJournalInbox(payload.journalMode);
       syncKidsCalendarEndReminders();
+      const tasksRes = isTasksApiEnabled() ? syncGoogleTasksChecklists() : { skipped: true };
       return jsonResponse({
         ok: true,
         scrapeRes,
         routeRes,
+        tasksRes,
         data: buildFullPullPayload()
       });
+    }
+
+    if (action === 'sync_google_tasks') {
+      if (!isTasksApiEnabled()) {
+        return jsonResponse({
+          ok: false,
+          error: 'Google Tasks API is not enabled in Apps Script yet. In Apps Script editor click Services (+) -> Google Tasks API -> Add, then redeploy New version.'
+        });
+      }
+      const tasksRes = syncGoogleTasksChecklists();
+      return jsonResponse({ ok: true, tasksRes, data: buildFullPullPayload() });
+    }
+
+    if (action === 'sync_project_to_tasks') {
+      if (!isTasksApiEnabled()) {
+        return jsonResponse({
+          ok: false,
+          error: 'Enable Services (+) -> Google Tasks API in Apps Script first.'
+        });
+      }
+      const res = syncProjectMilestonesToTasks(payload.projectId);
+      return jsonResponse({ ok: true, res, data: buildFullPullPayload() });
     }
 
     return jsonResponse({ ok: false, error: 'Unknown POST action: ' + action });
@@ -287,79 +312,101 @@ function jsonResponse(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
+function isTasksApiEnabled() {
+  return typeof Tasks !== 'undefined' && Tasks && Boolean(Tasks.Tasklists);
+}
+
 // ============================================================================
-// 3. PULL / PUSH STATE SERIALIZATION (SHEETS + DOCS + CALENDAR)
+// 3. PULL & MULTI-DEVICE ROW-LEVEL LWW MERGE (CONFLICT-SAFE!)
 // ============================================================================
 
 function buildFullPullPayload() {
   const props = PropertiesService.getScriptProperties();
 
-  const projects = readTabObjects('Projects').map((row) => {
-    const tags = safeJsonParse(row.tagsJson, row.primaryTag ? [row.primaryTag] : []);
-    const links = safeJsonParse(row.linksJson, []);
-    let tabs = { Summary: '', Milestones: '', Log: '', Research: '' };
-    if (row.docId && fileExists(row.docId)) {
-      try {
-        tabs = readDocTabsMap(row.docId);
-      } catch (e) {
-        // Fallback if doc temporarily inaccessible
+  const projects = readTabObjects('Projects')
+    .filter((r) => !r.deletedAt)
+    .map((row) => {
+      const tags = safeJsonParse(row.tagsJson, row.primaryTag ? [row.primaryTag] : []);
+      const links = safeJsonParse(row.linksJson, []);
+      let tabs = { Summary: '', Milestones: '', Log: '', Research: '' };
+      if (row.docId && fileExists(row.docId)) {
+        try {
+          tabs = readDocTabsMap(row.docId);
+        } catch (e) {}
       }
-    }
-    return {
-      id: String(row.id),
-      title: String(row.title || 'Untitled'),
-      category: String(row.category || 'Personal'),
-      primaryTag: String(row.primaryTag || ''),
-      tags,
-      status: String(row.status || 'active'),
-      priority: Number(row.priority) || 0.5,
-      manualBoost: Number(row.manualBoost) || 0,
-      dueAt: row.dueAt ? String(row.dueAt).slice(0, 10) : null,
-      lexorank: Number(row.lexorank) || 1000,
-      docId: row.docId ? String(row.docId) : '',
-      docUrl: String(row.docUrl || ''),
-      links: links.length ? links : row.docUrl ? [{ type: 'gdoc', label: row.title + ' (Doc)', url: row.docUrl }] : [],
-      createdAt: String(row.createdAt || new Date().toISOString()),
-      tabs
-    };
-  });
+      return {
+        id: String(row.id),
+        title: String(row.title || 'Untitled'),
+        category: String(row.category || 'Personal'),
+        primaryTag: String(row.primaryTag || ''),
+        tags,
+        status: String(row.status || 'active'),
+        priority: Number(row.priority) || 0.5,
+        manualBoost: Number(row.manualBoost) || 0,
+        dueAt: row.dueAt ? String(row.dueAt).slice(0, 10) : null,
+        lexorank: Number(row.lexorank) || 1000,
+        docId: row.docId ? String(row.docId) : '',
+        docUrl: String(row.docUrl || ''),
+        links: links.length ? links : row.docUrl ? [{ type: 'gdoc', label: row.title + ' (Doc)', url: row.docUrl }] : [],
+        createdAt: String(row.createdAt || new Date().toISOString()),
+        updatedAt: String(row.updatedAt || row.createdAt || new Date().toISOString()),
+        tabs
+      };
+    });
 
-  const tasks = readTabObjects('Tasks').map((r) => ({
-    id: String(r.id),
-    projectId: String(r.projectId || ''),
-    title: String(r.title || ''),
-    status: String(r.status || 'todo'),
-    activeMin: Number(r.activeMin) || 15,
-    passiveMin: Number(r.passiveMin) || 0,
-    executionMode: String(r.executionMode || 'focused'),
-    dueAt: r.dueAt ? String(r.dueAt).slice(0, 10) : null,
-    lexorank: Number(r.lexorank) || 1000
-  }));
+  const tasks = readTabObjects('Tasks')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      projectId: String(r.projectId || ''),
+      title: String(r.title || ''),
+      status: String(r.status || 'todo'),
+      activeMin: Number(r.activeMin) || 15,
+      passiveMin: Number(r.passiveMin) || 0,
+      executionMode: String(r.executionMode || 'focused'),
+      dueAt: r.dueAt ? String(r.dueAt).slice(0, 10) : null,
+      lexorank: Number(r.lexorank) || 1000,
+      externalTaskId: String(r.externalTaskId || ''),
+      updatedAt: String(r.updatedAt || new Date().toISOString())
+    }));
 
-  const pantryItems = readTabObjects('Pantry_Items').map((r) => ({
-    id: String(r.id),
-    name: String(r.name || ''),
-    category: String(r.category || 'Groceries'),
-    state: String(r.state || 'STOCKED'),
-    lastBoughtAt: String(r.lastBoughtAt || new Date().toISOString()),
-    medianCycleDays: Number(r.medianCycleDays) || 7
-  }));
+  const pantryItems = readTabObjects('Pantry_Items')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      name: String(r.name || ''),
+      category: String(r.category || 'Groceries'),
+      state: String(r.state || 'STOCKED'),
+      lastBoughtAt: String(r.lastBoughtAt || new Date().toISOString()),
+      medianCycleDays: Number(r.medianCycleDays) || 7,
+      externalTaskId: String(r.externalTaskId || ''),
+      updatedAt: String(r.updatedAt || r.lastBoughtAt || new Date().toISOString())
+    }));
 
-  const periodicTasks = readTabObjects('Periodic_Tasks').map((r) => ({
-    id: String(r.id),
-    title: String(r.title || ''),
-    cadenceDays: Number(r.cadenceDays) || 7,
-    leadWindowDays: Number(r.leadWindowDays) || 2,
-    nextDueAt: String(r.nextDueAt || new Date().toISOString().slice(0, 10)).slice(0, 10),
-    lastCompletedAt: String(r.lastCompletedAt || new Date().toISOString())
-  }));
+  const periodicTasks = readTabObjects('Periodic_Tasks')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      title: String(r.title || ''),
+      recurMode: String(r.recurMode || 'after_completion'),
+      dayOfWeek: r.dayOfWeek !== '' && r.dayOfWeek !== undefined ? Number(r.dayOfWeek) : undefined,
+      dayOfMonth: r.dayOfMonth !== '' && r.dayOfMonth !== undefined ? Number(r.dayOfMonth) : undefined,
+      cadenceDays: Number(r.cadenceDays) || 7,
+      leadWindowDays: Number(r.leadWindowDays) || 2,
+      nextDueAt: String(r.nextDueAt || new Date().toISOString().slice(0, 10)).slice(0, 10),
+      lastCompletedAt: String(r.lastCompletedAt || new Date().toISOString()),
+      updatedAt: String(r.updatedAt || r.lastCompletedAt || new Date().toISOString())
+    }));
 
-  const nags = readTabObjects('Nags').map((r) => ({
-    id: String(r.id),
-    title: String(r.title || ''),
-    done: String(r.done).toLowerCase() === 'true' || r.done === true,
-    createdAt: String(r.createdAt || new Date().toISOString())
-  }));
+  const nags = readTabObjects('Nags')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      title: String(r.title || ''),
+      done: String(r.done).toLowerCase() === 'true' || r.done === true,
+      createdAt: String(r.createdAt || new Date().toISOString()),
+      updatedAt: String(r.updatedAt || r.createdAt || new Date().toISOString())
+    }));
 
   const flaggedEmails = readTabObjects('Flagged_Emails').map((r) => ({
     id: String(r.id),
@@ -368,17 +415,21 @@ function buildFullPullPayload() {
     subject: String(r.subject || ''),
     receivedAt: String(r.receivedAt || new Date().toISOString()),
     url: String(r.url || 'https://mail.google.com'),
-    done: String(r.done).toLowerCase() === 'true' || r.done === true
+    done: String(r.done).toLowerCase() === 'true' || r.done === true,
+    updatedAt: String(r.updatedAt || r.receivedAt || new Date().toISOString())
   }));
 
-  const friends = readTabObjects('Friends').map((r) => ({
-    id: String(r.id),
-    name: String(r.name || ''),
-    email: String(r.email || ''),
-    targetCadenceDays: Number(r.targetCadenceDays) || 60,
-    lastContactedAt: String(r.lastContactedAt || new Date().toISOString()),
-    note: String(r.note || '')
-  }));
+  const friends = readTabObjects('Friends')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      name: String(r.name || ''),
+      email: String(r.email || ''),
+      targetCadenceDays: Number(r.targetCadenceDays) || 60,
+      lastContactedAt: String(r.lastContactedAt || new Date().toISOString()),
+      note: String(r.note || ''),
+      updatedAt: String(r.updatedAt || r.lastContactedAt || new Date().toISOString())
+    }));
 
   const completionsLog = readTabObjects('Completions_Log').map((r) => ({
     id: String(r.id),
@@ -408,12 +459,15 @@ function buildFullPullPayload() {
     dwellSec: Number(r.dwellSec) || 15
   }));
 
-  const ideaBins = readTabObjects('Idea_Bins').map((r) => ({
-    id: String(r.id),
-    tag: String(r.tag || ''),
-    suggestedCategory: String(r.suggestedCategory || 'Personal'),
-    snippets: safeJsonParse(r.snippetsJson, [])
-  }));
+  const ideaBins = readTabObjects('Idea_Bins')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: String(r.id),
+      tag: String(r.tag || ''),
+      suggestedCategory: String(r.suggestedCategory || 'Personal'),
+      snippets: safeJsonParse(r.snippetsJson, []),
+      updatedAt: String(r.updatedAt || new Date().toISOString())
+    }));
 
   const routedBlocks = readTabObjects('Routed_Blocks').map((r) => ({
     hash: String(r.hash),
@@ -424,14 +478,12 @@ function buildFullPullPayload() {
     routedAt: String(r.routedAt || new Date().toISOString())
   }));
 
-  // Live Journal_Inbox.gdoc text
   let journalText = '';
   const journalDocId = props.getProperty('JOURNAL_DOC_ID');
   if (journalDocId && fileExists(journalDocId)) {
     journalText = DocumentApp.openById(journalDocId).getBody().getText();
   }
 
-  // Live Upcoming Calendar Events (Today + Next 48h)
   const calendarEvents = fetchUpcomingCalendarEvents();
 
   return {
@@ -449,56 +501,108 @@ function buildFullPullPayload() {
     routedBlocks,
     journalText,
     calendarEvents,
+    tasksApiEnabled: isTasksApiEnabled(),
     syncedAt: new Date().toISOString()
   };
 }
 
-function applyPushState(payload) {
+/**
+ * Row-Level Last-Write-Wins (LWW) merge for mutable tables + Additive merge for logs!
+ * Prevents offline edits on phone & desktop from overwriting each other.
+ */
+function applyPushStateLww(payload) {
   const props = PropertiesService.getScriptProperties();
+  const nowIso = new Date().toISOString();
+  const tombstones = payload.tombstones || {}; // { entityType: { id: deletedAtIso } }
+  const stats = {};
+
+  const withTombstones = (type, list) => {
+    const out = (list || []).slice();
+    const map = tombstones[type] || {};
+    Object.keys(map).forEach((id) => {
+      if (!out.some((x) => String(x.id) === String(id))) {
+        out.push({ id, deletedAt: map[id], updatedAt: map[id] });
+      }
+    });
+    return out;
+  };
 
   if (Array.isArray(payload.projects)) {
-    writeTabObjects(
+    stats.projects = mergeTabLww(
       'Projects',
-      payload.projects.map((p) => ({
-        id: p.id,
-        title: p.title,
-        category: p.category,
-        primaryTag: p.primaryTag,
-        tagsJson: JSON.stringify(p.tags || []),
-        status: p.status || 'active',
-        priority: p.priority ?? 0.5,
-        manualBoost: p.manualBoost ?? 0,
-        dueAt: p.dueAt || '',
-        lexorank: p.lexorank ?? 1000,
-        docId: p.docId || '',
-        docUrl: p.docUrl || '',
-        linksJson: JSON.stringify(p.links || []),
-        createdAt: p.createdAt || new Date().toISOString()
-      }))
+      'id',
+      withTombstones(
+        'project',
+        payload.projects.map((p) => ({
+          id: p.id,
+          title: p.title,
+          category: p.category,
+          primaryTag: p.primaryTag,
+          tagsJson: JSON.stringify(p.tags || []),
+          status: p.status || 'active',
+          priority: p.priority ?? 0.5,
+          manualBoost: p.manualBoost ?? 0,
+          dueAt: p.dueAt || '',
+          lexorank: p.lexorank ?? 1000,
+          docId: p.docId || '',
+          docUrl: p.docUrl || '',
+          linksJson: JSON.stringify(p.links || []),
+          createdAt: p.createdAt || nowIso,
+          updatedAt: p.updatedAt || nowIso,
+          deletedAt: p.deletedAt || ''
+        }))
+      )
     );
   }
 
-  if (Array.isArray(payload.tasks)) writeTabObjects('Tasks', payload.tasks);
-  if (Array.isArray(payload.pantryItems)) writeTabObjects('Pantry_Items', payload.pantryItems);
-  if (Array.isArray(payload.periodicTasks)) writeTabObjects('Periodic_Tasks', payload.periodicTasks);
-  if (Array.isArray(payload.nags)) writeTabObjects('Nags', payload.nags);
-  if (Array.isArray(payload.flaggedEmails)) writeTabObjects('Flagged_Emails', payload.flaggedEmails);
-  if (Array.isArray(payload.friends)) writeTabObjects('Friends', payload.friends);
-  if (Array.isArray(payload.completionsLog)) writeTabObjects('Completions_Log', payload.completionsLog);
-  if (Array.isArray(payload.changeLog)) writeTabObjects('Change_Log', payload.changeLog);
-  if (Array.isArray(payload.attentionLog)) writeTabObjects('Attention_Log', payload.attentionLog);
-  if (Array.isArray(payload.routedBlocks)) writeTabObjects('Routed_Blocks', payload.routedBlocks);
-
+  if (Array.isArray(payload.tasks)) {
+    stats.tasks = mergeTabLww('Tasks', 'id', withTombstones('task', payload.tasks));
+  }
+  if (Array.isArray(payload.pantryItems)) {
+    stats.pantry = mergeTabLww('Pantry_Items', 'id', withTombstones('pantry', payload.pantryItems));
+  }
+  if (Array.isArray(payload.periodicTasks)) {
+    stats.periodic = mergeTabLww('Periodic_Tasks', 'id', withTombstones('periodic', payload.periodicTasks));
+  }
+  if (Array.isArray(payload.nags)) {
+    stats.nags = mergeTabLww('Nags', 'id', withTombstones('nag', payload.nags));
+  }
+  if (Array.isArray(payload.flaggedEmails)) {
+    stats.emails = mergeTabLww('Flagged_Emails', 'id', payload.flaggedEmails);
+  }
+  if (Array.isArray(payload.friends)) {
+    stats.friends = mergeTabLww('Friends', 'id', withTombstones('friend', payload.friends));
+  }
   if (Array.isArray(payload.ideaBins)) {
-    writeTabObjects(
+    stats.bins = mergeTabLww(
       'Idea_Bins',
-      payload.ideaBins.map((b) => ({
-        id: b.id,
-        tag: b.tag,
-        suggestedCategory: b.suggestedCategory || 'Personal',
-        snippetsJson: JSON.stringify(b.snippets || [])
-      }))
+      'id',
+      withTombstones(
+        'bin',
+        payload.ideaBins.map((b) => ({
+          id: b.id,
+          tag: b.tag,
+          suggestedCategory: b.suggestedCategory || 'Personal',
+          snippetsJson: JSON.stringify(b.snippets || []),
+          updatedAt: b.updatedAt || nowIso,
+          deletedAt: b.deletedAt || ''
+        }))
+      )
     );
+  }
+
+  // Additive append-only logs (never lose check-offs or edit history!)
+  if (Array.isArray(payload.completionsLog)) {
+    stats.completions = mergeTabAdditive('Completions_Log', 'id', payload.completionsLog);
+  }
+  if (Array.isArray(payload.changeLog)) {
+    stats.changes = mergeTabAdditive('Change_Log', 'id', payload.changeLog);
+  }
+  if (Array.isArray(payload.attentionLog)) {
+    stats.attention = mergeTabAdditive('Attention_Log', 'id', payload.attentionLog);
+  }
+  if (Array.isArray(payload.routedBlocks)) {
+    stats.routed = mergeTabAdditive('Routed_Blocks', 'hash', payload.routedBlocks);
   }
 
   if (typeof payload.journalText === 'string' && payload.pushJournal) {
@@ -509,10 +613,255 @@ function applyPushState(payload) {
       doc.saveAndClose();
     }
   }
+
+  return stats;
+}
+
+function mergeTabLww(tabName, keyCol, incomingList) {
+  const existing = readTabObjects(tabName);
+  const byKey = {};
+  existing.forEach((row) => {
+    const k = String(row[keyCol] || '');
+    if (k) byKey[k] = row;
+  });
+
+  let updated = 0;
+  let inserted = 0;
+
+  incomingList.forEach((inc) => {
+    const k = String(inc[keyCol] || '');
+    if (!k) return;
+    const prev = byKey[k];
+    if (!prev) {
+      byKey[k] = inc;
+      inserted++;
+      return;
+    }
+    const prevTs = Date.parse(prev.updatedAt || prev.lastBoughtAt || prev.createdAt || 0) || 0;
+    const incTs = Date.parse(inc.updatedAt || inc.lastBoughtAt || inc.createdAt || 0) || 0;
+    if (incTs >= prevTs) {
+      // Preserve externalTaskId or docId if server already assigned one and client sent blank
+      const merged = Object.assign({}, prev, inc);
+      if (!merged.externalTaskId && prev.externalTaskId) merged.externalTaskId = prev.externalTaskId;
+      if (!merged.docId && prev.docId) merged.docId = prev.docId;
+      if (!merged.docUrl && prev.docUrl) merged.docUrl = prev.docUrl;
+      byKey[k] = merged;
+      updated++;
+    }
+  });
+
+  writeTabObjects(tabName, Object.keys(byKey).map((k) => byKey[k]));
+  return { inserted, updated, total: Object.keys(byKey).length };
+}
+
+function mergeTabAdditive(tabName, keyCol, incomingList) {
+  const existing = readTabObjects(tabName);
+  const byKey = {};
+  existing.forEach((row) => {
+    const k = String(row[keyCol] || '');
+    if (k) byKey[k] = row;
+  });
+
+  let added = 0;
+  incomingList.forEach((inc) => {
+    const k = String(inc[keyCol] || '');
+    if (!k) return;
+    if (!byKey[k]) {
+      byKey[k] = inc;
+      added++;
+    } else if (inc.revertedAt && !byKey[k].revertedAt) {
+      byKey[k].revertedAt = inc.revertedAt;
+    }
+  });
+
+  writeTabObjects(tabName, Object.keys(byKey).map((k) => byKey[k]));
+  return { added, total: Object.keys(byKey).length };
 }
 
 // ============================================================================
-// 4. 4-TAB DOC TEMPLATE CLONER & TAB UPDATER
+// 4. BIDIRECTIONAL GOOGLE TASKS CHECKLIST PROVIDER (GROCERIES + PROJECTS)
+// ============================================================================
+
+function getOrCreateTaskList(title) {
+  const lists = Tasks.Tasklists.list().items || [];
+  for (let i = 0; i < lists.length; i++) {
+    if (lists[i].title === title) return lists[i];
+  }
+  return Tasks.Tasklists.insert({ title });
+}
+
+/**
+ * Bidirectional sync between Pantry_Items (LOW groceries) and Google Tasks list "ProjTodo Groceries".
+ * - LOW item in ProjTodo -> created/reopened in Google Tasks
+ * - Checked off in Google Tasks at the store -> marks STOCKED, logs Completions_Log, refines medianCycleDays
+ * - Voice-added in Google Tasks ("Hey Google, add strawberries to ProjTodo Groceries") -> creates LOW Pantry item!
+ */
+function syncGoogleTasksChecklists() {
+  const list = getOrCreateTaskList(DEFAULTS.GROCERIES_TASKLIST_TITLE);
+  const remoteResp = Tasks.Tasks.list(list.id, { showCompleted: true, showHidden: true, maxResults: 100 });
+  const remoteTasks = remoteResp.items || [];
+  const remoteById = {};
+  const remoteByTitle = {};
+  remoteTasks.forEach((t) => {
+    remoteById[t.id] = t;
+    if (t.title) remoteByTitle[t.title.trim().toLowerCase()] = t;
+  });
+
+  const pantry = readTabObjects('Pantry_Items');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const compSheet = ss.getSheetByName('Completions_Log');
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const seenRemoteIds = new Set();
+
+  let pushedLow = 0;
+  let checkedOffFromStore = 0;
+  let importedVoiceItems = 0;
+
+  // 1. Reconcile existing Pantry items against Google Tasks
+  pantry.forEach((item) => {
+    if (item.deletedAt) return;
+    let rt = (item.externalTaskId && remoteById[item.externalTaskId]) || remoteByTitle[String(item.name).trim().toLowerCase()];
+
+    if (rt) {
+      seenRemoteIds.add(rt.id);
+      item.externalTaskId = rt.id;
+
+      if (item.state === 'LOW' && rt.status === 'completed') {
+        // Check if completed AFTER item was flagged LOW
+        const compMs = Date.parse(rt.completed || rt.updated || 0) || 0;
+        const itemUpdMs = Date.parse(item.updatedAt || 0) || 0;
+        if (compMs >= itemUpdMs - 60000) {
+          // Checked off at the grocery store!
+          const daysSince = Math.max(1, Math.round((nowMs - (Date.parse(item.lastBoughtAt) || nowMs)) / 86400000));
+          const oldCycle = Number(item.medianCycleDays) || 7;
+          item.medianCycleDays = Math.max(2, Math.round((oldCycle * 2 + daysSince) / 3));
+          item.state = 'STOCKED';
+          item.lastBoughtAt = rt.completed || nowIso;
+          item.updatedAt = nowIso;
+          compSheet.appendRow(['CMP_' + Date.now() + '_' + checkedOffFromStore, item.id, item.name, '', 'Pantry', item.lastBoughtAt, 'gtasks']);
+          checkedOffFromStore++;
+        } else {
+          // Re-flagged LOW in ProjTodo more recently -> reopen in Google Tasks!
+          Tasks.Tasks.patch({ status: 'needsAction', completed: null }, list.id, rt.id);
+          pushedLow++;
+        }
+      } else if (item.state === 'STOCKED' && rt.status === 'needsAction') {
+        const rtUpdMs = Date.parse(rt.updated || 0) || 0;
+        const itemUpdMs = Date.parse(item.updatedAt || 0) || 0;
+        if (rtUpdMs > itemUpdMs) {
+          // Re-opened in Google Tasks -> mark LOW in ProjTodo
+          item.state = 'LOW';
+          item.updatedAt = nowIso;
+        } else {
+          // Bought in ProjTodo -> complete in Google Tasks
+          Tasks.Tasks.patch({ status: 'completed' }, list.id, rt.id);
+        }
+      }
+    } else if (item.state === 'LOW') {
+      // Create new task in Google Tasks for LOW grocery item
+      const created = Tasks.Tasks.insert({ title: item.name, notes: 'Synced from ProjTodo Pantry (' + item.id + ')' }, list.id);
+      item.externalTaskId = created.id;
+      seenRemoteIds.add(created.id);
+      pushedLow++;
+    }
+  });
+
+  // 2. Import any brand-new open items added directly in Google Tasks (e.g. via Google Assistant!)
+  remoteTasks.forEach((rt) => {
+    if (seenRemoteIds.has(rt.id) || rt.status === 'completed' || !rt.title) return;
+    pantry.push({
+      id: 'PAN_' + Date.now() + '_' + importedVoiceItems,
+      name: rt.title.trim(),
+      category: 'Groceries',
+      state: 'LOW',
+      lastBoughtAt: new Date(nowMs - 7 * 86400000).toISOString(),
+      medianCycleDays: 7,
+      externalTaskId: rt.id,
+      updatedAt: nowIso,
+      deletedAt: ''
+    });
+    importedVoiceItems++;
+  });
+
+  writeTabObjects('Pantry_Items', pantry);
+  return { listTitle: list.title, pushedLow, checkedOffFromStore, importedVoiceItems };
+}
+
+/**
+ * Syncs a specific Project's milestones bidirectionally to a dedicated Google Tasks list ("ProjTodo: <Project>").
+ */
+function syncProjectMilestonesToTasks(projectId) {
+  const projects = readTabObjects('Projects');
+  const proj = projects.find((p) => String(p.id) === String(projectId));
+  if (!proj) throw new Error('Project not found: ' + projectId);
+
+  const list = getOrCreateTaskList('ProjTodo: ' + proj.title);
+  const remoteTasks = (Tasks.Tasks.list(list.id, { showCompleted: true, showHidden: true, maxResults: 100 }).items) || [];
+  const remoteById = {};
+  remoteTasks.forEach((t) => (remoteById[t.id] = t));
+
+  const allTasks = readTabObjects('Tasks');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const compSheet = ss.getSheetByName('Completions_Log');
+  const nowIso = new Date().toISOString();
+  const seenIds = new Set();
+  let exported = 0;
+  let completedFromRemote = 0;
+  let importedNew = 0;
+
+  allTasks.forEach((t) => {
+    if (String(t.projectId) !== String(projectId) || t.deletedAt) return;
+    const rt = t.externalTaskId ? remoteById[t.externalTaskId] : null;
+    if (rt) {
+      seenIds.add(rt.id);
+      if (t.status !== 'done' && rt.status === 'completed') {
+        t.status = 'done';
+        t.updatedAt = nowIso;
+        compSheet.appendRow(['CMP_' + Date.now(), t.id, t.title, projectId, 'Task', rt.completed || nowIso, 'gtasks']);
+        completedFromRemote++;
+      } else if (t.status === 'done' && rt.status === 'needsAction') {
+        Tasks.Tasks.patch({ status: 'completed' }, list.id, rt.id);
+      }
+    } else if (t.status !== 'done') {
+      const created = Tasks.Tasks.insert(
+        {
+          title: t.title,
+          notes: (t.activeMin || 15) + 'm · ' + (t.executionMode || 'focused') + ' · ProjTodo:' + t.id
+        },
+        list.id
+      );
+      t.externalTaskId = created.id;
+      seenIds.add(created.id);
+      exported++;
+    }
+  });
+
+  remoteTasks.forEach((rt) => {
+    if (seenIds.has(rt.id) || rt.status === 'completed' || !rt.title) return;
+    allTasks.push({
+      id: 'T_' + Date.now() + '_' + importedNew,
+      projectId,
+      title: rt.title.trim(),
+      status: 'todo',
+      activeMin: 15,
+      passiveMin: 0,
+      executionMode: 'focused',
+      dueAt: rt.due ? String(rt.due).slice(0, 10) : '',
+      lexorank: 9000 + importedNew * 100,
+      externalTaskId: rt.id,
+      updatedAt: nowIso,
+      deletedAt: ''
+    });
+    importedNew++;
+  });
+
+  writeTabObjects('Tasks', allTasks);
+  return { listTitle: list.title, exported, completedFromRemote, importedNew };
+}
+
+// ============================================================================
+// 5. 4-TAB DOC TEMPLATE CLONER & TAB UPDATER
 // ============================================================================
 
 function createProjectFromTemplate(title, category, primaryTag, dueIso, summary, initialLog, priority) {
@@ -548,10 +897,9 @@ function createProjectFromTemplate(title, category, primaryTag, dueIso, summary,
   }
   doc.saveAndClose();
 
-  const createdAt = new Date().toISOString();
+  const nowIso = new Date().toISOString();
   const tabs = readDocTabsMap(docId);
 
-  // Seed initial snapshot so future edits measure true diff
   const snapFolder = DriveApp.getFolderById(props.getProperty('SNAPSHOTS_FOLDER_ID'));
   writeSnapshot(snapFolder, docId, extractAllTabsText(DocumentApp.openById(docId)));
 
@@ -569,18 +917,17 @@ function createProjectFromTemplate(title, category, primaryTag, dueIso, summary,
     docId,
     docUrl,
     links: [{ type: 'gdoc', label: title + ' (4-Tab Doc)', url: docUrl }],
-    createdAt,
+    createdAt: nowIso,
+    updatedAt: nowIso,
     tabs
   };
 
-  // Append row to Projects sheet
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('Projects');
-  sheet.appendRow([
+  ss.getSheetByName('Projects').appendRow([
     project.id, project.title, project.category, project.primaryTag,
     JSON.stringify(project.tags), project.status, project.priority, project.manualBoost,
     project.dueAt || '', project.lexorank, project.docId, project.docUrl,
-    JSON.stringify(project.links), project.createdAt
+    JSON.stringify(project.links), project.createdAt, project.updatedAt, ''
   ]);
 
   return project;
@@ -619,27 +966,58 @@ function updateProjectDocTab(docId, projectId, tabName, newText) {
 }
 
 // ============================================================================
-// 5. BACKGROUND SNAPSHOT-DIFF SCRAPER & JOURNAL ROUTER
+// 6. SNAPSHOT-DIFF SCRAPER, CROSS-DOC `>> #tag` ROUTER & HEADING JOURNAL ROUTER
 // ============================================================================
 
 function scrapeModifiedProjectDocs() {
   const props = PropertiesService.getScriptProperties();
   const lastRunIso = props.getProperty('LAST_SCRAPE_ISO') || new Date(Date.now() - 86400000).toISOString();
   const nowIso = new Date().toISOString();
+  const todayStr = nowIso.slice(0, 10);
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const changeSheet = ss.getSheetByName('Change_Log');
   const snapFolder = DriveApp.getFolderById(props.getProperty('SNAPSHOTS_FOLDER_ID'));
-  const projects = readTabObjects('Projects');
+  const projects = readTabObjects('Projects').filter((p) => !p.deletedAt);
+
+  const tagToProject = {};
+  projects.forEach((p) => {
+    if (p.primaryTag && p.docId) tagToProject[String(p.primaryTag).toLowerCase()] = p;
+  });
 
   let updatedCount = 0;
+  let crossRoutedCount = 0;
+
   projects.forEach((p) => {
     if (!p.docId || !fileExists(p.docId)) return;
     const file = DriveApp.getFileById(p.docId);
     if (file.getLastUpdated().toISOString() <= lastRunIso) return;
 
     const doc = DocumentApp.openById(p.docId);
-    const fullText = extractAllTabsText(doc);
+
+    // Cross-Doc `>> #tag: note` extraction across all tabs of this Doc!
+    doc.getTabs().forEach((tab) => {
+      const body = tab.asDocumentTab().getBody();
+      for (let i = 0; i < body.getNumChildren(); i++) {
+        const el = body.getChild(i);
+        if (el.getType() !== DocumentApp.ElementType.PARAGRAPH) continue;
+        const para = el.asParagraph();
+        const txt = para.getText();
+        if (txt.indexOf('✓ [→') !== -1) continue;
+        const m = txt.match(/^\s*>>\s*#([\w-]+)\s*:?\s*(.+)$/);
+        if (!m) continue;
+        const target = tagToProject[m[1].toLowerCase()];
+        if (target && target.id !== p.id) {
+          appendBlocksToDocTab(target.docId, 'Log', [{ isList: false, text: m[2].trim() }], todayStr + ' (from ' + p.title + ')');
+          para.appendText('  ✓ [→ ' + target.title + ']');
+          crossRoutedCount++;
+        }
+      }
+    });
+    doc.saveAndClose();
+
+    const refreshed = DocumentApp.openById(p.docId);
+    const fullText = extractAllTabsText(refreshed);
     const prevText = readSnapshot(snapFolder, p.docId);
     const diff = computeTextDiff(prevText, fullText);
 
@@ -652,7 +1030,7 @@ function scrapeModifiedProjectDocs() {
         p.docId,
         nowIso,
         diff.weight,
-        'Doc edit detected in ' + p.title + ' (Δ' + diff.deltaAbs + ' chars / ' + diff.docLen + ')',
+        'Doc edit in ' + p.title + ' (Δ' + diff.deltaAbs + ' chars / ' + diff.docLen + ')',
         ''
       ]);
       updatedCount++;
@@ -660,18 +1038,23 @@ function scrapeModifiedProjectDocs() {
   });
 
   props.setProperty('LAST_SCRAPE_ISO', nowIso);
-  return { scanned: projects.length, updatedCount };
+  return { scanned: projects.length, updatedCount, crossRoutedCount };
 }
 
-function routeJournalInbox() {
+/**
+ * Heading-Section & Bullet-Preserving Journal Tag Router!
+ * Groups native Google Docs Headings (H1/H2/H3) OR Markdown `## Heading #tag` with all child paragraphs & bullets,
+ * copies them cleanly into target Project Doc tabs (Log / Research / Milestones), and supports Stamp or Archive mode.
+ */
+function routeJournalInbox(overrideMode) {
   const props = PropertiesService.getScriptProperties();
   const journalDocId = props.getProperty('JOURNAL_DOC_ID');
   if (!journalDocId || !fileExists(journalDocId)) return { routedProjects: 0, routedBins: 0 };
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const routedSheet = ss.getSheetByName('Routed_Blocks');
-  const projects = readTabObjects('Projects');
-  const mode = props.getProperty('JOURNAL_MODE') || DEFAULTS.JOURNAL_MODE;
+  const projects = readTabObjects('Projects').filter((p) => !p.deletedAt);
+  const mode = overrideMode || props.getProperty('JOURNAL_MODE') || DEFAULTS.JOURNAL_MODE;
 
   const tagToProject = {};
   projects.forEach((p) => {
@@ -679,52 +1062,148 @@ function routeJournalInbox() {
   });
 
   const routedHashes = new Set(readTabObjects('Routed_Blocks').map((r) => String(r.hash)));
-  const ideaBins = readTabObjects('Idea_Bins').map((r) => ({
-    id: r.id,
-    tag: r.tag,
-    suggestedCategory: r.suggestedCategory || 'Personal',
-    snippets: safeJsonParse(r.snippetsJson, [])
-  }));
+  const ideaBins = readTabObjects('Idea_Bins')
+    .filter((r) => !r.deletedAt)
+    .map((r) => ({
+      id: r.id,
+      tag: r.tag,
+      suggestedCategory: r.suggestedCategory || 'Personal',
+      snippets: safeJsonParse(r.snippetsJson, []),
+      updatedAt: r.updatedAt || new Date().toISOString(),
+      deletedAt: ''
+    }));
 
   const journalDoc = DocumentApp.openById(journalDocId);
   const body = journalDoc.getBody();
   const todayStr = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  // Segment body children into Heading sections or standalone paragraphs
+  const sections = [];
+  const totalChildren = body.getNumChildren();
+  let idx = 0;
+
+  while (idx < totalChildren) {
+    const el = body.getChild(idx);
+    const type = el.getType();
+    if (type !== DocumentApp.ElementType.PARAGRAPH && type !== DocumentApp.ElementType.LIST_ITEM) {
+      idx++;
+      continue;
+    }
+
+    const txt = el.getText().trim();
+    if (!txt || /^###\s+\d{4}[-.]\d{2}[-.]\d{2}/.test(txt)) {
+      idx++;
+      continue;
+    }
+
+    const isNativeHeading =
+      type === DocumentApp.ElementType.PARAGRAPH &&
+      el.asParagraph().getHeading() !== DocumentApp.ParagraphHeading.NORMAL;
+    const isMdHeading = /^#{1,2}\s+/.test(txt);
+
+    if (isNativeHeading || isMdHeading) {
+      const elements = [el];
+      const items = [{ isList: false, text: txt }];
+      idx++;
+      while (idx < totalChildren) {
+        const next = body.getChild(idx);
+        const nt = next.getType();
+        if (nt === DocumentApp.ElementType.PARAGRAPH) {
+          const nTxt = next.asParagraph().getText().trim();
+          const nHead = next.asParagraph().getHeading() !== DocumentApp.ParagraphHeading.NORMAL;
+          if (nHead || /^#{1,3}\s+/.test(nTxt)) break;
+          if (nTxt) {
+            elements.push(next);
+            items.push({ isList: false, text: nTxt });
+          }
+          idx++;
+        } else if (nt === DocumentApp.ElementType.LIST_ITEM) {
+          const lTxt = next.asListItem().getText().trim();
+          if (lTxt) {
+            elements.push(next);
+            items.push({ isList: true, text: lTxt });
+          }
+          idx++;
+        } else {
+          break;
+        }
+      }
+      sections.push({ elements, items });
+    } else {
+      sections.push({
+        elements: [el],
+        items: [{ isList: type === DocumentApp.ElementType.LIST_ITEM, text: txt }]
+      });
+      idx++;
+    }
+  }
+
   let routedProjects = 0;
   let routedBins = 0;
+  const archiveItems = [];
+  const elementsToRemove = [];
 
-  for (let i = 0; i < body.getNumChildren(); i++) {
-    const el = body.getChild(i);
-    if (el.getType() !== DocumentApp.ElementType.PARAGRAPH) continue;
-    const p = el.asParagraph();
-    const text = p.getText().trim();
-    if (!text || text.indexOf('✓ [→') !== -1 || /^###\s+\d{4}/.test(text)) continue;
+  sections.forEach((sec) => {
+    const fullText = sec.items.map((it) => it.text).join('\n');
+    if (fullText.indexOf('✓ [→') !== -1) return;
 
-    const tags = (text.match(/#([\w-]+)/g) || []).map((t) => t.slice(1).toLowerCase());
-    if (tags.length === 0) continue;
+    const tags = (fullText.match(/#([\w-]+)/g) || []).map((t) => t.slice(1).toLowerCase());
+    if (tags.length === 0) return;
 
-    const hash = computeHash(text);
-    if (routedHashes.has(hash)) continue;
+    const hash = computeHash(fullText);
+    if (routedHashes.has(hash)) return;
 
     const matchedTag = tags.find((t) => Boolean(tagToProject[t]));
     if (matchedTag) {
       const target = tagToProject[matchedTag];
       const targetTab = tags.indexOf('research') !== -1 ? 'Research' : 'Log';
-      appendToDocTab(target.docId, targetTab, '\n--- ' + todayStr + ' (from Journal) ---\n' + text);
-      routedSheet.appendRow([hash, 'Journal_Inbox', target.id, target.title, targetTab, new Date().toISOString()]);
-      if (mode === 'stamp') p.appendText('  ✓ [→ ' + target.title + ' · ' + targetTab + ']');
+      appendBlocksToDocTab(target.docId, targetTab, sec.items, todayStr + ' (from Journal)');
+      routedSheet.appendRow([hash, 'Journal_Inbox', target.id, target.title, targetTab, nowIso]);
+
+      if (mode === 'archive') {
+        archiveItems.push('[' + todayStr + ' → ' + target.title + ' · ' + targetTab + ']\n' + fullText);
+        sec.elements.forEach((el) => elementsToRemove.push(el));
+      } else {
+        const lastEl = sec.elements[sec.elements.length - 1];
+        lastEl.appendText('  ✓ [→ ' + target.title + ' · ' + targetTab + ']');
+      }
       routedProjects++;
     } else {
-      const newTag = tags[0];
+      const newTag = tags.find((t) => ['research', 'milestone', 'inbox'].indexOf(t) === -1) || tags[0];
       let bin = ideaBins.find((b) => b.tag === newTag);
       if (!bin) {
-        bin = { id: 'bin_' + Date.now(), tag: newTag, suggestedCategory: 'Personal', snippets: [] };
+        bin = { id: 'bin_' + Date.now() + '_' + routedBins, tag: newTag, suggestedCategory: 'Personal', snippets: [], updatedAt: nowIso, deletedAt: '' };
         ideaBins.unshift(bin);
       }
-      bin.snippets.push({ id: hash, text, capturedAt: new Date().toISOString() });
-      routedSheet.appendRow([hash, 'Journal_Inbox', '', 'Bin #' + newTag, 'IdeaBin', new Date().toISOString()]);
-      if (mode === 'stamp') p.appendText('  ✓ [→ Bin #' + newTag + ']');
+      bin.snippets.push({ id: hash, text: fullText, capturedAt: nowIso });
+      bin.updatedAt = nowIso;
+      routedSheet.appendRow([hash, 'Journal_Inbox', '', 'Bin #' + newTag, 'IdeaBin', nowIso]);
+
+      if (mode === 'archive') {
+        archiveItems.push('[' + todayStr + ' → Bin #' + newTag + ']\n' + fullText);
+        sec.elements.forEach((el) => elementsToRemove.push(el));
+      } else {
+        const lastEl = sec.elements[sec.elements.length - 1];
+        lastEl.appendText('  ✓ [→ Bin #' + newTag + ']');
+      }
       routedBins++;
     }
+  });
+
+  // In archive mode, move routed elements to Archived tab (if present) or remove after logging
+  if (mode === 'archive' && archiveItems.length > 0) {
+    const archiveTab = findTabByTitle(journalDoc, 'Archived');
+    if (archiveTab) {
+      const aBody = archiveTab.asDocumentTab().getBody();
+      archiveItems.forEach((txt) => aBody.appendParagraph(txt));
+    }
+    elementsToRemove.forEach((el) => {
+      try {
+        if (el.getParent().getNumChildren() > 1) el.removeFromParent();
+        else el.clear();
+      } catch (e) {}
+    });
   }
 
   journalDoc.saveAndClose();
@@ -736,15 +1215,17 @@ function routeJournalInbox() {
         id: b.id,
         tag: b.tag,
         suggestedCategory: b.suggestedCategory,
-        snippetsJson: JSON.stringify(b.snippets)
+        snippetsJson: JSON.stringify(b.snippets),
+        updatedAt: b.updatedAt,
+        deletedAt: ''
       }))
     );
   }
-  return { routedProjects, routedBins };
+  return { routedProjects, routedBins, mode };
 }
 
 // ============================================================================
-// 6. KIDS CALENDAR DRI ANALYZER + COMPANION BEFORE-END REMINDERS
+// 7. KIDS CALENDAR DRI ANALYZER + COMPANION BEFORE-END REMINDERS
 // ============================================================================
 
 function fetchUpcomingCalendarEvents() {
@@ -790,7 +1271,7 @@ function updateCalendarEventDri(eventId, dropoffDri, pickupDri) {
   const ev = cal.getEventById(eventId);
   if (!ev) return false;
 
-  let desc = (ev.getDescription() || '')
+  const desc = (ev.getDescription() || '')
     .replace(/Dropoff\s*:\s*[A-Za-z]+\s*\n?/gi, '')
     .replace(/Pickup\s*:\s*[A-Za-z]+\s*\n?/gi, '')
     .trim();
@@ -798,7 +1279,6 @@ function updateCalendarEventDri(eventId, dropoffDri, pickupDri) {
   const driLines = ['Dropoff: ' + (dropoffDri || 'Unassigned'), 'Pickup: ' + (pickupDri || 'Unassigned')].join('\n');
   ev.setDescription((desc ? desc + '\n\n' : '') + driLines);
 
-  // Immediately synchronize companion before-end pickup alarm
   syncKidsCalendarEndReminders();
   return true;
 }
@@ -839,14 +1319,13 @@ function syncKidsCalendarEndReminders() {
         existing[0].setTime(reminderTime, reminderTime);
       }
     } else if (existing.length > 0) {
-      // Pickup DRI changed away from Me -> remove companion alarm from my calendar!
       existing.forEach((c) => c.deleteEvent());
     }
   });
 }
 
 // ============================================================================
-// 7. HELPERS
+// 8. HELPERS
 // ============================================================================
 
 function readTabObjects(tabName) {
@@ -855,11 +1334,14 @@ function readTabObjects(tabName) {
   if (!sheet || sheet.getLastRow() < 2) return [];
   const data = sheet.getDataRange().getValues();
   const headers = data[0].map(String);
-  return data.slice(1).filter((r) => r.some((v) => v !== '')).map((row) => {
-    const obj = {};
-    headers.forEach((h, i) => (obj[h] = row[i]));
-    return obj;
-  });
+  return data
+    .slice(1)
+    .filter((r) => r.some((v) => v !== ''))
+    .map((row) => {
+      const obj = {};
+      headers.forEach((h, i) => (obj[h] = row[i]));
+      return obj;
+    });
 }
 
 function writeTabObjects(tabName, objects) {
@@ -929,10 +1411,17 @@ function extractAllTabsText(doc) {
     .join('\n\n');
 }
 
-function appendToDocTab(docId, tabTitle, text) {
+function appendBlocksToDocTab(docId, tabTitle, items, headerLabel) {
   const doc = DocumentApp.openById(docId);
   const tab = findTabByTitle(doc, tabTitle);
-  if (tab) tab.asDocumentTab().getBody().appendParagraph(text);
+  if (tab) {
+    const body = tab.asDocumentTab().getBody();
+    body.appendParagraph('\n--- ' + headerLabel + ' ---');
+    items.forEach((it) => {
+      if (it.isList) body.appendListItem(it.text);
+      else body.appendParagraph(it.text);
+    });
+  }
   doc.saveAndClose();
 }
 

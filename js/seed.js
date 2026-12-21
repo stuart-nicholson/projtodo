@@ -359,13 +359,13 @@ export function createSeedState() {
       { id: 'PAN-7', name: 'Dishwasher Pods', category: 'Household', state: 'STOCKED', lastBoughtAt: daysAgo(22), medianCycleDays: 35 }
     ],
 
-    // Periodic Tasks with Ambient Lead-Window Awareness
+    // Periodic Tasks with Ambient Lead-Window Awareness (Calendar-Anchored & Completion-Anchored)
     periodicTasks: [
-      { id: 'PER-1', title: 'Take out Garbage & Recycling', cadenceDays: 7, leadWindowDays: 1, nextDueAt: daysFromNow(0), lastCompletedAt: daysAgo(7) },
-      { id: 'PER-2', title: 'Check Credit Card Statement & Subscriptions', cadenceDays: 30, leadWindowDays: 5, nextDueAt: daysFromNow(2), lastCompletedAt: daysAgo(28) },
-      { id: 'PER-3', title: 'Pay Electric & Water Utility Bills', cadenceDays: 30, leadWindowDays: 7, nextDueAt: daysFromNow(5), lastCompletedAt: daysAgo(25) },
-      { id: 'PER-4', title: 'Replace Furnace / HVAC Air Filter', cadenceDays: 90, leadWindowDays: 14, nextDueAt: daysFromNow(9), lastCompletedAt: daysAgo(81) },
-      { id: 'PER-5', title: 'Verify Offsite NAS Backup Health', cadenceDays: 30, leadWindowDays: 5, nextDueAt: daysFromNow(16), lastCompletedAt: daysAgo(14) }
+      { id: 'PER-1', title: 'Take out Garbage & Recycling', recurMode: 'weekly_day', dayOfWeek: 5, cadenceDays: 7, leadWindowDays: 1, nextDueAt: daysFromNow(0), lastCompletedAt: daysAgo(7) },
+      { id: 'PER-2', title: 'Check Credit Card Statement & Subscriptions', recurMode: 'monthly_day', dayOfMonth: 14, cadenceDays: 30, leadWindowDays: 5, nextDueAt: daysFromNow(2), lastCompletedAt: daysAgo(28) },
+      { id: 'PER-3', title: 'Pay Electric & Water Utility Bills', recurMode: 'monthly_day', dayOfMonth: 17, cadenceDays: 30, leadWindowDays: 7, nextDueAt: daysFromNow(5), lastCompletedAt: daysAgo(25) },
+      { id: 'PER-4', title: 'Replace Furnace / HVAC Air Filter', recurMode: 'after_completion', cadenceDays: 90, leadWindowDays: 14, nextDueAt: daysFromNow(9), lastCompletedAt: daysAgo(81) },
+      { id: 'PER-5', title: 'Verify Offsite NAS Backup Health', recurMode: 'after_completion', cadenceDays: 30, leadWindowDays: 5, nextDueAt: daysFromNow(16), lastCompletedAt: daysAgo(14) }
     ],
 
     // Multi-Inbox Flagged Emails (GTD)
