@@ -109,6 +109,9 @@ export function renderSyncView(container, ctx) {
             <button id="btn-gas-scrape" class="btn btn-secondary" ${!configured || busy ? 'disabled' : ''}>
               ⚡ Run Remote Doc Scraper &amp; Journal Router
             </button>
+            <button id="btn-gas-qr" class="btn btn-secondary" ${!configured ? 'disabled' : ''} title="Generate a local QR code to pair your Android phone in one scan">
+              📱 Phone QR Setup
+            </button>
           </div>
 
           ${
@@ -225,4 +228,5 @@ export function renderSyncView(container, ctx) {
   container.querySelector('#btn-gas-pull')?.addEventListener('click', () => ctx.pullGoogleData());
   container.querySelector('#btn-gas-push')?.addEventListener('click', () => ctx.pushGoogleData({ pushJournal: true }));
   container.querySelector('#btn-gas-scrape')?.addEventListener('click', () => ctx.runGoogleScraper());
+  container.querySelector('#btn-gas-qr')?.addEventListener('click', () => ctx.openPhonePairingQr());
 }

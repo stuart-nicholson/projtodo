@@ -2,8 +2,10 @@
 
 import { clearState, loadState, saveState } from './db.js';
 import {
+  buildPairingUrl,
   createRemoteProjectDoc,
   isSyncConfigured,
+  parsePairingHash,
   pingGoogleWorkspace,
   pullFromGoogleWorkspace,
   pushStateToGoogleWorkspace,
@@ -12,6 +14,7 @@ import {
   updateRemoteDocTab
 } from './googleSync.js';
 import { rankBetween } from './lexorank.js';
+import { renderQrSvg } from './qrcode.js';
 import { parseQuickCapture, runJournalRouter } from './router.js';
 import { computeTextDiffMagnitude, WEIGHT_PRESETS } from './scoring.js';
 import { createSeedState, DEMO_REF_ISO } from './seed.js';
@@ -322,6 +325,16 @@ const ctx = {
       syncStatus.busy = false;
       await persistAndRender(null, { skipAutoPush: true });
     }
+  },
+
+  openPhonePairingQr() {
+    if (!isSyncConfigured(state.settings)) {
+      toast('Save your Web App URL and SYNC_TOKEN first');
+      return;
+    }
+    const dlg = document.getElementById('dlg-qr');
+    renderQrModalBody();
+    if (!dlg.open) dlg.showModal();
   },
 
   openProject(projectId) {
@@ -1054,6 +1067,64 @@ async function handleQuickCaptureSubmit(e) {
   persistAndRender(null, { pushJournal: alsoJournal || parsed.kind === 'inbox_note' });
 }
 
+function renderQrModalBody() {
+  const body = document.getElementById('qr-modal-body');
+  const currentUrl = window.location.origin + window.location.pathname;
+  const defaultTarget = state.settings.phoneAppUrl || currentUrl;
+
+  body.innerHTML = `
+    <div class="form-grid">
+      <label class="field">
+        <span>Target App URL for Phone (your GitHub Pages / Netlify HTTPS URL, or PC Wi-Fi IP)</span>
+        <input
+          id="qr-target-url"
+          type="url"
+          value="${esc(defaultTarget)}"
+          placeholder="https://your-name.github.io/projtodo/"
+        />
+      </label>
+      <div id="qr-localhost-warn"></div>
+      <div id="qr-preview-frame" class="qr-frame"></div>
+    </div>
+  `;
+
+  const input = body.querySelector('#qr-target-url');
+  const warnBox = body.querySelector('#qr-localhost-warn');
+  const frame = body.querySelector('#qr-preview-frame');
+
+  const updateQr = () => {
+    const targetUrl = input.value.trim();
+    state.settings.phoneAppUrl = targetUrl;
+    saveState(state);
+
+    const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(targetUrl);
+    warnBox.innerHTML = isLocalhost
+      ? `<div class="row-item ramp-amber small"><span>⚠ <strong>Heads up:</strong> <code>localhost</code> won't open on your phone. Paste your hosted HTTPS URL (GitHub Pages / Netlify / Tailscale) or PC Wi-Fi IP above and the QR code will update live.</span></div>`
+      : '';
+
+    if (!targetUrl) {
+      frame.innerHTML = `<span class="muted small">Enter your app URL above to generate the pairing QR code.</span>`;
+      return;
+    }
+
+    try {
+      const pairUrl = buildPairingUrl(targetUrl, state.settings.webAppUrl, state.settings.syncToken);
+      const { svg, version, size } = renderQrSvg(pairUrl, { quiet: 4, pixelSize: 248 });
+      frame.innerHTML = `
+        <div class="qr-svg-wrap">${svg}</div>
+        <div class="small muted">
+          QR Version ${version} (${size}×${size}) · ${pairUrl.length} chars · ECC-L
+        </div>
+      `;
+    } catch (err) {
+      frame.innerHTML = `<span class="badge badge-danger">Could not generate QR: ${esc(err.message)}</span>`;
+    }
+  };
+
+  input.addEventListener('input', updateQr);
+  updateQr();
+}
+
 function openTimeMachine() {
   const dlg = document.getElementById('dlg-timemachine');
   renderTimeMachineBody();
@@ -1185,6 +1256,18 @@ function setupGlobalEvents() {
     renderTimeMachineBody();
   });
 
+  document.getElementById('btn-copy-pair-link').addEventListener('click', async () => {
+    const urlInput = document.getElementById('dlg-qr')?.querySelector('#qr-target-url');
+    const targetUrl = (urlInput?.value || window.location.origin + window.location.pathname).trim();
+    try {
+      const pairUrl = buildPairingUrl(targetUrl, state.settings.webAppUrl, state.settings.syncToken);
+      await navigator.clipboard.writeText(pairUrl);
+      toast('Copied phone pairing link to clipboard!');
+    } catch (err) {
+      toast(`Copy failed: ${err.message}`);
+    }
+  });
+
   document.querySelectorAll('[data-close-dialog]').forEach((btn) =>
     btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDialog)?.close())
   );
@@ -1249,11 +1332,22 @@ async function init() {
   state.settings = {
     webAppUrl: '',
     syncToken: '',
+    phoneAppUrl: '',
     autoPush: true,
     lastSyncedAt: null,
     remoteMeta: null,
     ...state.settings
   };
+
+  // Handle 1-scan Phone Pairing QR (#pair=...) and immediately scrub credentials from URL bar
+  const paired = parsePairingHash(window.location.hash);
+  if (paired) {
+    state.settings.webAppUrl = paired.webAppUrl;
+    state.settings.syncToken = paired.syncToken;
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    logSync(true, 'Paired via QR code / pairing link (URL hash scrubbed)');
+  }
+
   await saveState(state);
 
   const params = new URLSearchParams(window.location.search);
@@ -1265,6 +1359,21 @@ async function init() {
   setupGlobalEvents();
   renderChrome();
   renderCurrentView();
+
+  if (paired) {
+    toast('📱 Phone paired! Pulling live data from Google Workspace...');
+    ctx.pullGoogleData();
+  }
+
+  window.addEventListener('hashchange', async () => {
+    const p = parsePairingHash(window.location.hash);
+    if (!p) return;
+    state.settings.webAppUrl = p.webAppUrl;
+    state.settings.syncToken = p.syncToken;
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    await persistAndRender('📱 Phone paired! Pulling live data...', { skipAutoPush: true });
+    ctx.pullGoogleData();
+  });
 
   const shared = [params.get('capture_title'), params.get('capture_text'), params.get('capture_url')]
     .filter(Boolean)

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'projtodo-v3';
+const CACHE_NAME = 'projtodo-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const ASSETS = [
   './js/db.js',
   './js/googleSync.js',
   './js/lexorank.js',
+  './js/qrcode.js',
   './js/scoring.js',
   './js/undo.js',
   './js/router.js',

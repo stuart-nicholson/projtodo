@@ -94,3 +94,42 @@ export async function updateRemoteCalendarDri(webAppUrl, token, { eventId, dropo
 export async function runRemoteScraperAndPull(webAppUrl, token) {
   return gasPost(webAppUrl, token, 'run_scraper', {});
 }
+
+/**
+ * Builds a compact phone pairing URL using the URL #hash fragment
+ * (hash fragments are never transmitted in HTTP requests to static hosts).
+ */
+export function buildPairingUrl(targetAppUrl, webAppUrl, syncToken) {
+  const base = (targetAppUrl || window.location.origin + window.location.pathname).trim().split('#')[0];
+  const cleanGas = normalizeWebAppUrl(webAppUrl);
+  const token = syncToken.trim();
+
+  // Compress standard Apps Script deployment URL to keep QR code compact & fast to scan
+  const deployMatch = cleanGas.match(/^https:\/\/script\.google\.com\/macros\/s\/([^/?#]+)\/exec$/);
+  const params = new URLSearchParams();
+  if (deployMatch) {
+    params.set('d', deployMatch[1]);
+  } else {
+    params.set('u', cleanGas);
+  }
+  params.set('t', token);
+
+  return `${base}#pair=${params.toString()}`;
+}
+
+/**
+ * Parses a #pair=... hash fragment into { webAppUrl, syncToken } or returns null.
+ */
+export function parsePairingHash(hashStr) {
+  if (!hashStr || !hashStr.startsWith('#pair=')) return null;
+  const params = new URLSearchParams(hashStr.slice('#pair='.length));
+  const token = params.get('t')?.trim();
+  const deployId = params.get('d')?.trim();
+  const rawUrl = params.get('u')?.trim();
+  const webAppUrl = deployId
+    ? `https://script.google.com/macros/s/${deployId}/exec`
+    : rawUrl || '';
+
+  if (!webAppUrl || !token) return null;
+  return { webAppUrl, syncToken: token };
+}

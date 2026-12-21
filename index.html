@@ -208,6 +208,27 @@
     </div>
   </dialog>
 
+  <!-- Phone Pairing QR Code Dialog -->
+  <dialog id="dlg-qr" class="modal" aria-labelledby="dlg-qr-title">
+    <div class="modal-surface">
+      <div class="modal-header">
+        <div>
+          <h2 id="dlg-qr-title">📱 Phone Quick-Pairing QR Code</h2>
+          <p class="muted small">Scan with your phone camera to auto-configure Google Sync and pull your live data in one tap.</p>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-qr" aria-label="Close">✕</button>
+      </div>
+      <div id="qr-modal-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <span class="muted small">100% local SVG · credentials live only in <code>#hash</code> &amp; scrub on open</span>
+        <div class="footer-actions">
+          <button type="button" id="btn-copy-pair-link" class="btn btn-secondary btn-sm">Copy Pairing Link</button>
+          <button type="button" class="btn btn-primary btn-sm" data-close-dialog="dlg-qr">Done</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Mobile Bottom Navigation -->
   <nav class="mobile-nav" aria-label="Mobile Navigation">
     <button class="mnav-btn active" data-view="today"><span>☀</span><small>Today</small></button>
