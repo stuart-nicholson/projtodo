@@ -1,6 +1,7 @@
 // Chronological Journal Tag Scraper / Router + Quick Capture Micro-Syntax Parser
 
 import { computeTextDiffMagnitude } from './scoring.js';
+import { DEFAULT_TIME_ZONE, formatYmdDot } from './ui.js';
 import { recordMutation } from './undo.js';
 
 function simpleHash(str) {
@@ -199,7 +200,8 @@ export function runJournalRouter(state, { mode = 'stamp', refDateIso } = {}) {
   const prevJournal = state.journalText;
   const blocks = parseJournalBlocks(prevJournal);
   const routedHashSet = new Set((state.routedBlocks || []).map((r) => r.hash));
-  const dateStamp = (refDateIso || new Date().toISOString()).slice(0, 10);
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
+  const dateStamp = formatYmdDot(refDateIso || Date.now(), tz);
 
   const summary = {
     routedToProjects: [],
@@ -350,7 +352,8 @@ export function routeCrossDocLines(state, sourceProjectId, tabName, { refDateIso
   if (!srcProj || !srcProj.tabs?.[tabName]) return 0;
 
   const lines = srcProj.tabs[tabName].split(/\r?\n/);
-  const dateStamp = (refDateIso || new Date().toISOString()).slice(0, 10);
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
+  const dateStamp = formatYmdDot(refDateIso || Date.now(), tz);
   let routedCount = 0;
 
   for (let i = 0; i < lines.length; i++) {

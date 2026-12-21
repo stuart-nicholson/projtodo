@@ -2,7 +2,15 @@
 
 import { computeCalendarFreeGaps, describePeriodicRule } from '../schedule.js';
 import { CATEGORY_COLORS, computeProjectMetrics, daysBetween } from '../scoring.js';
-import { esc, formatDuration, subtractMinutesFromHHMM } from '../ui.js';
+import {
+  calendarDaysDiff,
+  DEFAULT_TIME_ZONE,
+  esc,
+  formatDuration,
+  formatYmdDash,
+  formatYmdDot,
+  subtractMinutesFromHHMM
+} from '../ui.js';
 
 let timeFilterMax = 'next_gap'; // 'next_gap' | 10 | 15 | 30 | 'async'
 let inboxFilter = 'All';
@@ -12,9 +20,10 @@ let showAddFriendForm = false;
 
 export function renderTodayView(container, ctx) {
   const { state, refNowMs, refDateStr } = ctx;
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
 
-  // Compute live free gaps between today's scheduled calendar events
-  const freeGaps = computeCalendarFreeGaps(state.calendarEvents, refNowMs);
+  // Compute live free gaps between today's scheduled calendar events in app timeZone
+  const freeGaps = computeCalendarFreeGaps(state.calendarEvents, refNowMs, tz);
   const nextGap = freeGaps[0] || null;
   const activeMaxMin =
     timeFilterMax === 'next_gap' ? (nextGap ? nextGap.durationMin : 30) : Number(timeFilterMax);
@@ -46,13 +55,15 @@ export function renderTodayView(container, ctx) {
 
   const lowPantryNames = pantryView.filter((p) => p.state === 'LOW').map((p) => p.name);
 
-  // Periodic tasks with lead-window continuous ambient awareness
+  // Periodic tasks with lead-window continuous ambient awareness (timezone-safe calendar diff!)
   const periodicView = state.periodicTasks
     .map((pt) => {
-      const daysLeft = Math.round((Date.parse(pt.nextDueAt) - refNowMs) / 86400000);
+      const diff = calendarDaysDiff(pt.nextDueAt, refNowMs, tz);
+      const daysLeft = diff !== null ? diff : 0;
       const inLeadWindow = daysLeft <= (pt.leadWindowDays ?? 3);
       const rampClass = daysLeft <= 0 ? 'ramp-urgent' : daysLeft <= 2 ? 'ramp-amber' : 'ramp-calm';
-      return { ...pt, daysLeft, inLeadWindow, rampClass };
+      const dueDot = formatYmdDot(pt.nextDueAt, tz, refNowMs);
+      return { ...pt, daysLeft, inLeadWindow, rampClass, dueDot };
     })
     .sort((a, b) => a.daysLeft - b.daysLeft);
 
@@ -83,7 +94,7 @@ export function renderTodayView(container, ctx) {
     .slice(0, 6);
 
   const activeNags = state.nags.filter((n) => !n.done);
-  const todayIso = new Date(refNowMs).toISOString().slice(0, 10);
+  const todayInputVal = formatYmdDash(refNowMs, tz);
 
   container.innerHTML = `
     <div class="today-hero">
@@ -397,7 +408,7 @@ export function renderTodayView(container, ctx) {
                     </label>
                     <label class="field">
                       <span>Next Due Date</span>
-                      <input type="date" id="per-due" class="input" value="${todayIso}" required />
+                      <input type="date" id="per-due" class="input" value="${todayInputVal}" required />
                     </label>
                   </div>
                   <div style="display:flex;justify-content:flex-end">
@@ -427,7 +438,7 @@ export function renderTodayView(container, ctx) {
                             <button class="btn btn-xs btn-secondary" data-complete-periodic="${pt.id}" title="Log completion & advance next due date">✓</button>
                             <div>
                               <div class="row-title">${esc(pt.title)}</div>
-                              <div class="muted small">${esc(describePeriodicRule(pt))} · ${pt.leadWindowDays}d ambient lead</div>
+                              <div class="muted small">${esc(describePeriodicRule(pt))} · due ${esc(pt.dueDot || '')} · ${pt.leadWindowDays}d lead</div>
                             </div>
                           </div>
                           <div class="toolbar-group">
@@ -657,7 +668,8 @@ export function renderTodayView(container, ctx) {
     const recurMode = container.querySelector('#per-mode').value;
     const paramVal = Number(container.querySelector('#per-param-val').value);
     const leadWindowDays = Number(container.querySelector('#per-lead').value) || 3;
-    const nextDueAt = container.querySelector('#per-due').value || todayIso;
+    const rawDue = container.querySelector('#per-due').value || todayInputVal;
+    const nextDueAt = formatYmdDot(rawDue, tz, refNowMs);
 
     ctx.addPeriodicTask({
       title,

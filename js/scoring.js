@@ -1,5 +1,7 @@
 // Multi-factor Bubble-Up Scoring Engine + Doc Snapshot Diff Magnitude
 
+import { calendarDaysDiff, DEFAULT_TIME_ZONE, formatYmdDot } from './ui.js';
+
 export const WEIGHT_PRESETS = {
   balanced: { label: 'Balanced', u: 0.30, m: 0.25, a: 0.20, r: 0.25 },
   deadline: { label: 'Deadline Crunch', u: 0.55, m: 0.20, a: 0.10, r: 0.15 },
@@ -133,28 +135,31 @@ export function computeProjectMetrics(project, state, refNowMs, presetKey = 'bal
   const attention = 1 - Math.exp(-attnMass / 6.0);
 
   // 3. Slack-Aware Due Date Urgency U(P)
-  const candidateDueDates = [];
-  if (project.dueAt) candidateDueDates.push(Date.parse(project.dueAt));
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
+  const candidateDates = [];
+  if (project.dueAt) candidateDates.push(project.dueAt);
   for (const t of incompleteTasks) {
-    if (t.dueAt) candidateDueDates.push(Date.parse(t.dueAt));
+    if (t.dueAt) candidateDates.push(t.dueAt);
   }
   let urgency = 0.05;
   let earliestDueIso = null;
   let daysUntilDue = null;
 
-  if (candidateDueDates.length > 0) {
-    const earliestMs = Math.min(...candidateDueDates.filter(Number.isFinite));
-    if (Number.isFinite(earliestMs)) {
-      earliestDueIso = new Date(earliestMs).toISOString().slice(0, 10);
-      const rawDays = (earliestMs - refNowMs) / 86400000;
+  if (candidateDates.length > 0) {
+    const scored = candidateDates
+      .map((val) => ({ val, diff: calendarDaysDiff(val, refNowMs, tz) }))
+      .filter((x) => x.diff !== null)
+      .sort((a, b) => a.diff - b.diff);
+
+    if (scored.length > 0) {
+      earliestDueIso = formatYmdDot(scored[0].val, tz, refNowMs);
+      const rawDays = scored[0].diff;
       daysUntilDue = rawDays;
-      // Subtract estimated effort slack (in days, assuming ~2h focused work/day)
       const effortDays = remainingActiveMin / 120;
       const slackDays = rawDays - effortDays;
       if (slackDays <= 0) {
         urgency = 1.0;
       } else {
-        // Steep hyperbolic ramp inside 21 days
         urgency = Math.min(0.98, Math.max(0.05, 1 / (1 + Math.pow(slackDays / 5.5, 1.45))));
       }
     }

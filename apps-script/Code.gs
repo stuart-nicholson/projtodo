@@ -18,6 +18,7 @@
  */
 
 const DEFAULTS = {
+  TIME_ZONE: 'America/Los_Angeles', // Default PST / PDT
   FAMILY_CALENDAR_ID: 'primary',
   JOURNAL_MODE: 'stamp', // 'stamp' | 'archive'
   DEFAULT_PICKUP_LEAD_MIN: 15,
@@ -212,7 +213,10 @@ function doGet(e) {
     }
 
     if (action === 'pull') {
-      return jsonResponse({ ok: true, data: buildFullPullPayload() });
+      if (params.tz) {
+        PropertiesService.getScriptProperties().setProperty('APP_TIME_ZONE', String(params.tz));
+      }
+      return jsonResponse({ ok: true, data: buildFullPullPayload(params.tz) });
     }
 
     return jsonResponse({ ok: false, error: 'Unknown GET action: ' + action });
@@ -234,6 +238,9 @@ function doPost(e) {
     const payload = body.payload || {};
 
     if (action === 'push_state') {
+      if (payload.timeZone) {
+        PropertiesService.getScriptProperties().setProperty('APP_TIME_ZONE', String(payload.timeZone));
+      }
       const mergeStats = applyPushStateLww(payload);
       return jsonResponse({ ok: true, mergeStats, syncedAt: new Date().toISOString() });
     }
@@ -262,6 +269,9 @@ function doPost(e) {
     }
 
     if (action === 'run_scraper') {
+      if (payload.timeZone) {
+        PropertiesService.getScriptProperties().setProperty('APP_TIME_ZONE', String(payload.timeZone));
+      }
       const scrapeRes = scrapeModifiedProjectDocs();
       const routeRes = routeJournalInbox(payload.journalMode);
       syncKidsCalendarEndReminders();
@@ -271,7 +281,7 @@ function doPost(e) {
         scrapeRes,
         routeRes,
         tasksRes,
-        data: buildFullPullPayload()
+        data: buildFullPullPayload(payload.timeZone)
       });
     }
 
@@ -320,8 +330,9 @@ function isTasksApiEnabled() {
 // 3. PULL & MULTI-DEVICE ROW-LEVEL LWW MERGE (CONFLICT-SAFE!)
 // ============================================================================
 
-function buildFullPullPayload() {
+function buildFullPullPayload(overrideTz) {
   const props = PropertiesService.getScriptProperties();
+  const tz = overrideTz || props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
 
   const projects = readTabObjects('Projects')
     .filter((r) => !r.deletedAt)
@@ -343,13 +354,13 @@ function buildFullPullPayload() {
         status: String(row.status || 'active'),
         priority: Number(row.priority) || 0.5,
         manualBoost: Number(row.manualBoost) || 0,
-        dueAt: row.dueAt ? String(row.dueAt).slice(0, 10) : null,
+        dueAt: normalizeDateDot(row.dueAt, tz) || null,
         lexorank: Number(row.lexorank) || 1000,
         docId: row.docId ? String(row.docId) : '',
         docUrl: String(row.docUrl || ''),
         links: links.length ? links : row.docUrl ? [{ type: 'gdoc', label: row.title + ' (Doc)', url: row.docUrl }] : [],
-        createdAt: String(row.createdAt || new Date().toISOString()),
-        updatedAt: String(row.updatedAt || row.createdAt || new Date().toISOString()),
+        createdAt: normalizeIsoTimestamp(row.createdAt),
+        updatedAt: normalizeIsoTimestamp(row.updatedAt || row.createdAt),
         tabs
       };
     });
@@ -364,10 +375,10 @@ function buildFullPullPayload() {
       activeMin: Number(r.activeMin) || 15,
       passiveMin: Number(r.passiveMin) || 0,
       executionMode: String(r.executionMode || 'focused'),
-      dueAt: r.dueAt ? String(r.dueAt).slice(0, 10) : null,
+      dueAt: normalizeDateDot(r.dueAt, tz) || null,
       lexorank: Number(r.lexorank) || 1000,
       externalTaskId: String(r.externalTaskId || ''),
-      updatedAt: String(r.updatedAt || new Date().toISOString())
+      updatedAt: normalizeIsoTimestamp(r.updatedAt)
     }));
 
   const pantryItems = readTabObjects('Pantry_Items')
@@ -377,10 +388,10 @@ function buildFullPullPayload() {
       name: String(r.name || ''),
       category: String(r.category || 'Groceries'),
       state: String(r.state || 'STOCKED'),
-      lastBoughtAt: String(r.lastBoughtAt || new Date().toISOString()),
+      lastBoughtAt: normalizeIsoTimestamp(r.lastBoughtAt),
       medianCycleDays: Number(r.medianCycleDays) || 7,
       externalTaskId: String(r.externalTaskId || ''),
-      updatedAt: String(r.updatedAt || r.lastBoughtAt || new Date().toISOString())
+      updatedAt: normalizeIsoTimestamp(r.updatedAt || r.lastBoughtAt)
     }));
 
   const periodicTasks = readTabObjects('Periodic_Tasks')
@@ -393,9 +404,9 @@ function buildFullPullPayload() {
       dayOfMonth: r.dayOfMonth !== '' && r.dayOfMonth !== undefined ? Number(r.dayOfMonth) : undefined,
       cadenceDays: Number(r.cadenceDays) || 7,
       leadWindowDays: Number(r.leadWindowDays) || 2,
-      nextDueAt: String(r.nextDueAt || new Date().toISOString().slice(0, 10)).slice(0, 10),
-      lastCompletedAt: String(r.lastCompletedAt || new Date().toISOString()),
-      updatedAt: String(r.updatedAt || r.lastCompletedAt || new Date().toISOString())
+      nextDueAt: normalizeDateDot(r.nextDueAt, tz) || Utilities.formatDate(new Date(), tz, 'yyyy.MM.dd'),
+      lastCompletedAt: normalizeIsoTimestamp(r.lastCompletedAt),
+      updatedAt: normalizeIsoTimestamp(r.updatedAt || r.lastCompletedAt)
     }));
 
   const nags = readTabObjects('Nags')
@@ -404,8 +415,8 @@ function buildFullPullPayload() {
       id: String(r.id),
       title: String(r.title || ''),
       done: String(r.done).toLowerCase() === 'true' || r.done === true,
-      createdAt: String(r.createdAt || new Date().toISOString()),
-      updatedAt: String(r.updatedAt || r.createdAt || new Date().toISOString())
+      createdAt: normalizeIsoTimestamp(r.createdAt),
+      updatedAt: normalizeIsoTimestamp(r.updatedAt || r.createdAt)
     }));
 
   const flaggedEmails = readTabObjects('Flagged_Emails').map((r) => ({
@@ -413,10 +424,10 @@ function buildFullPullPayload() {
     account: String(r.account || 'Personal'),
     from: String(r.from || ''),
     subject: String(r.subject || ''),
-    receivedAt: String(r.receivedAt || new Date().toISOString()),
+    receivedAt: normalizeIsoTimestamp(r.receivedAt),
     url: String(r.url || 'https://mail.google.com'),
     done: String(r.done).toLowerCase() === 'true' || r.done === true,
-    updatedAt: String(r.updatedAt || r.receivedAt || new Date().toISOString())
+    updatedAt: normalizeIsoTimestamp(r.updatedAt || r.receivedAt)
   }));
 
   const friends = readTabObjects('Friends')
@@ -426,9 +437,9 @@ function buildFullPullPayload() {
       name: String(r.name || ''),
       email: String(r.email || ''),
       targetCadenceDays: Number(r.targetCadenceDays) || 60,
-      lastContactedAt: String(r.lastContactedAt || new Date().toISOString()),
+      lastContactedAt: normalizeIsoTimestamp(r.lastContactedAt),
       note: String(r.note || ''),
-      updatedAt: String(r.updatedAt || r.lastContactedAt || new Date().toISOString())
+      updatedAt: normalizeIsoTimestamp(r.updatedAt || r.lastContactedAt)
     }));
 
   const completionsLog = readTabObjects('Completions_Log').map((r) => ({
@@ -437,7 +448,7 @@ function buildFullPullPayload() {
     itemTitle: String(r.itemTitle || ''),
     projectId: r.projectId ? String(r.projectId) : null,
     category: String(r.category || 'Task'),
-    completedAt: String(r.completedAt || new Date().toISOString()),
+    completedAt: normalizeIsoTimestamp(r.completedAt),
     source: String(r.source || 'app')
   }));
 
@@ -446,16 +457,16 @@ function buildFullPullPayload() {
     batchId: String(r.batchId || ''),
     projectId: String(r.projectId || ''),
     entityId: String(r.entityId || ''),
-    timestamp: String(r.timestamp || new Date().toISOString()),
+    timestamp: normalizeIsoTimestamp(r.timestamp),
     changeWeight: Number(r.changeWeight) || 0.5,
     summary: String(r.summary || ''),
-    revertedAt: r.revertedAt ? String(r.revertedAt) : null
+    revertedAt: r.revertedAt ? normalizeIsoTimestamp(r.revertedAt) : null
   }));
 
   const attentionLog = readTabObjects('Attention_Log').map((r) => ({
     id: String(r.id),
     projectId: String(r.projectId || ''),
-    openedAt: String(r.openedAt || new Date().toISOString()),
+    openedAt: normalizeIsoTimestamp(r.openedAt),
     dwellSec: Number(r.dwellSec) || 15
   }));
 
@@ -484,7 +495,7 @@ function buildFullPullPayload() {
     journalText = DocumentApp.openById(journalDocId).getBody().getText();
   }
 
-  const calendarEvents = fetchUpcomingCalendarEvents();
+  const calendarEvents = fetchUpcomingCalendarEvents(tz);
 
   return {
     projects,
@@ -973,7 +984,8 @@ function scrapeModifiedProjectDocs() {
   const props = PropertiesService.getScriptProperties();
   const lastRunIso = props.getProperty('LAST_SCRAPE_ISO') || new Date(Date.now() - 86400000).toISOString();
   const nowIso = new Date().toISOString();
-  const todayStr = nowIso.slice(0, 10);
+  const tz = props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
+  const todayStr = Utilities.formatDate(new Date(), tz, 'yyyy.MM.dd');
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const changeSheet = ss.getSheetByName('Change_Log');
@@ -1075,7 +1087,8 @@ function routeJournalInbox(overrideMode) {
 
   const journalDoc = DocumentApp.openById(journalDocId);
   const body = journalDoc.getBody();
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const tz = props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
+  const todayStr = Utilities.formatDate(new Date(), tz, 'yyyy.MM.dd');
   const nowIso = new Date().toISOString();
 
   // Segment body children into Heading sections or standalone paragraphs
@@ -1228,14 +1241,14 @@ function routeJournalInbox(overrideMode) {
 // 7. KIDS CALENDAR DRI ANALYZER + COMPANION BEFORE-END REMINDERS
 // ============================================================================
 
-function fetchUpcomingCalendarEvents() {
+function fetchUpcomingCalendarEvents(overrideTz) {
   const props = PropertiesService.getScriptProperties();
   const calId = props.getProperty('FAMILY_CALENDAR_ID') || DEFAULTS.FAMILY_CALENDAR_ID;
   const cal = CalendarApp.getCalendarById(calId) || CalendarApp.getDefaultCalendar();
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   const end = new Date(start.getTime() + DEFAULTS.CALENDAR_LOOKAHEAD_HOURS * 3600000);
-  const tz = Session.getScriptTimeZone();
+  const tz = overrideTz || props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
 
   return cal
     .getEvents(start, end)
@@ -1460,4 +1473,42 @@ function computeTextDiff(oldText, newText) {
 function computeHash(str) {
   const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, str);
   return Utilities.base64EncodeWebSafe(bytes).slice(0, 12);
+}
+
+/**
+ * Safely normalizes Google Sheets Date objects, yyyy-MM-dd, yyyy.MM.dd, or truncated
+ * "Fri Jun 12" strings into canonical `yyyy.MM.dd` without ever corrupting the year!
+ */
+function normalizeDateDot(val, tz) {
+  if (val === null || val === undefined || val === '') return '';
+  const zone = tz || PropertiesService.getScriptProperties().getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, zone, 'yyyy.MM.dd');
+  }
+  const s = String(val).trim();
+  if (!s) return '';
+  const m = s.match(/^(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})/);
+  if (m) {
+    return m[1] + '.' + ('0' + m[2]).slice(-2) + '.' + ('0' + m[3]).slice(-2);
+  }
+  // Repair truncated Date.toString().slice(0,10) like "Fri Jun 12"
+  const months = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+  const tr = s.match(/^(?:[A-Za-z]{3}\s+)?([A-Za-z]{3})\s+(\d{1,2})(?:\s+(\d{4}))?/);
+  if (tr && months[tr[1].toLowerCase()]) {
+    const yr = tr[3] || Utilities.formatDate(new Date(), zone, 'yyyy');
+    return yr + '.' + months[tr[1].toLowerCase()] + '.' + ('0' + tr[2]).slice(-2);
+  }
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return Utilities.formatDate(parsed, zone, 'yyyy.MM.dd');
+  }
+  return '';
+}
+
+function normalizeIsoTimestamp(val) {
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return val.toISOString();
+  }
+  if (!val) return new Date().toISOString();
+  return String(val);
 }

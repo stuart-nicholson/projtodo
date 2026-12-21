@@ -19,10 +19,11 @@ function normalizeWebAppUrl(rawUrl) {
   return trimmed.replace(/\/macros\/u\/\d+\/s\//, '/macros/s/');
 }
 
-async function gasGet(webAppUrl, token, action) {
+async function gasGet(webAppUrl, token, action, extraParams = {}) {
   const base = normalizeWebAppUrl(webAppUrl);
   const sep = base.includes('?') ? '&' : '?';
-  const url = `${base}${sep}action=${encodeURIComponent(action)}&token=${encodeURIComponent(token.trim())}`;
+  const qs = new URLSearchParams({ action, token: token.trim(), ...extraParams }).toString();
+  const url = `${base}${sep}${qs}`;
   const res = await fetch(url, { method: 'GET', redirect: 'follow', credentials: 'omit' });
   if (!res.ok) throw new Error(`HTTP ${res.status} from Apps Script Web App`);
   const json = await res.json();
@@ -53,8 +54,8 @@ export async function pingGoogleWorkspace(webAppUrl, token) {
   return gasGet(webAppUrl, token, 'ping');
 }
 
-export async function pullFromGoogleWorkspace(webAppUrl, token) {
-  const res = await gasGet(webAppUrl, token, 'pull');
+export async function pullFromGoogleWorkspace(webAppUrl, token, { timeZone } = {}) {
+  const res = await gasGet(webAppUrl, token, 'pull', timeZone ? { tz: timeZone } : {});
   return res.data;
 }
 
@@ -74,6 +75,7 @@ export async function pushStateToGoogleWorkspace(webAppUrl, token, state, { push
     routedBlocks: state.routedBlocks,
     tombstones: state.tombstones || {},
     journalText: state.journalText,
+    timeZone: state.settings?.timeZone || 'America/Los_Angeles',
     pushJournal
   };
   return gasPost(webAppUrl, token, 'push_state', payload);
@@ -92,8 +94,8 @@ export async function updateRemoteCalendarDri(webAppUrl, token, { eventId, dropo
   return gasPost(webAppUrl, token, 'update_calendar_dri', { eventId, dropoffDri, pickupDri });
 }
 
-export async function runRemoteScraperAndPull(webAppUrl, token, { journalMode } = {}) {
-  return gasPost(webAppUrl, token, 'run_scraper', { journalMode });
+export async function runRemoteScraperAndPull(webAppUrl, token, { journalMode, timeZone } = {}) {
+  return gasPost(webAppUrl, token, 'run_scraper', { journalMode, timeZone });
 }
 
 export async function syncRemoteGoogleTasks(webAppUrl, token) {

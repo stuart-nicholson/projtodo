@@ -21,7 +21,7 @@ import { parseQuickCapture, routeCrossDocLines, runJournalRouter } from './route
 import { computeNextPeriodicDue } from './schedule.js';
 import { computeTextDiffMagnitude, WEIGHT_PRESETS } from './scoring.js';
 import { createSeedState, DEMO_REF_ISO } from './seed.js';
-import { APP_VERSION, esc } from './ui.js';
+import { APP_VERSION, DEFAULT_TIME_ZONE, esc, formatYmdDot, formatZonedHeaderDate, formatZonedTime } from './ui.js';
 import {
   recordMutation,
   revertHourlyBatch,
@@ -47,13 +47,31 @@ const syncStatus = {
   logs: []
 };
 
+function getAppTz() {
+  return state?.settings?.timeZone || DEFAULT_TIME_ZONE;
+}
+
 function logSync(ok, message) {
   syncStatus.logs.unshift({
     ok,
     message,
-    time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    time: formatZonedTime(Date.now(), getAppTz())
   });
   if (syncStatus.logs.length > 20) syncStatus.logs.pop();
+}
+
+function repairCorruptedDates(st) {
+  const tz = st.settings?.timeZone || DEFAULT_TIME_ZONE;
+  const refMs = st.settings?.useDemoDate ? Date.parse(st.settings.demoDateIso || DEMO_REF_ISO) : Date.now();
+  (st.periodicTasks || []).forEach((pt) => {
+    if (pt.nextDueAt) pt.nextDueAt = formatYmdDot(pt.nextDueAt, tz, refMs);
+  });
+  (st.projects || []).forEach((p) => {
+    if (p.dueAt) p.dueAt = formatYmdDot(p.dueAt, tz, refMs);
+  });
+  (st.tasks || []).forEach((t) => {
+    if (t.dueAt) t.dueAt = formatYmdDot(t.dueAt, tz, refMs);
+  });
 }
 
 function recordTombstone(type, id) {
@@ -71,8 +89,7 @@ function getRefIso() {
 }
 
 function getRefDateStr() {
-  const d = new Date(getRefNowMs());
-  return d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+  return formatZonedHeaderDate(getRefNowMs(), getAppTz());
 }
 
 function toast(msg, actionLabel = null, actionFn = null) {
@@ -118,7 +135,8 @@ function renderChrome() {
   if (versionPill) versionPill.textContent = APP_VERSION;
 
   const pill = document.getElementById('sim-date-pill');
-  pill.textContent = state.settings.useDemoDate ? '2026.06.12 (Demo)' : new Date().toISOString().slice(0, 10);
+  const todayDot = formatYmdDot(getRefNowMs(), getAppTz());
+  pill.textContent = state.settings.useDemoDate ? `${todayDot} (Demo)` : todayDot;
 
   // Sync status pill
   const syncDot = document.getElementById('sync-status-dot');
@@ -212,6 +230,7 @@ function applyPulledData(data) {
   // Switch to live clock automatically when pulling real Google Workspace data
   state.settings.useDemoDate = false;
   state.settings.lastSyncedAt = data.syncedAt || new Date().toISOString();
+  repairCorruptedDates(state);
 }
 
 const ctx = {
@@ -274,7 +293,9 @@ const ctx = {
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
     try {
-      const data = await pullFromGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken);
+      const data = await pullFromGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, {
+        timeZone: getAppTz()
+      });
       applyPulledData(data);
       logSync(
         true,
@@ -324,7 +345,8 @@ const ctx = {
     if (currentView === 'sync') renderCurrentView();
     try {
       const res = await runRemoteScraperAndPull(state.settings.webAppUrl, state.settings.syncToken, {
-        journalMode: state.settings.journalRouteMode || 'stamp'
+        journalMode: state.settings.journalRouteMode || 'stamp',
+        timeZone: getAppTz()
       });
       if (res.data) applyPulledData(res.data);
       const s = res.scrapeRes || {};
@@ -751,6 +773,10 @@ const ctx = {
 
   addPeriodicTask({ title, recurMode, cadenceDays, dayOfWeek, dayOfMonth, leadWindowDays, nextDueAt }) {
     const nowIso = new Date().toISOString();
+    const tz = getAppTz();
+    const dueDot = nextDueAt
+      ? formatYmdDot(nextDueAt, tz, getRefNowMs())
+      : computeNextPeriodicDue({ recurMode, cadenceDays, dayOfWeek, dayOfMonth }, getRefNowMs(), tz);
     const pt = {
       id: `PER_${Date.now()}`,
       title,
@@ -759,7 +785,7 @@ const ctx = {
       dayOfWeek,
       dayOfMonth,
       leadWindowDays: Number(leadWindowDays) ?? 3,
-      nextDueAt: nextDueAt || computeNextPeriodicDue({ recurMode, cadenceDays, dayOfWeek, dayOfMonth }, getRefNowMs()),
+      nextDueAt: dueDot,
       lastCompletedAt: getRefIso(),
       updatedAt: nowIso
     };
@@ -800,7 +826,7 @@ const ctx = {
     if (!pt) return;
     const oldDue = pt.nextDueAt;
     pt.lastCompletedAt = getRefIso();
-    pt.nextDueAt = computeNextPeriodicDue(pt, getRefNowMs());
+    pt.nextDueAt = computeNextPeriodicDue(pt, getRefNowMs(), getAppTz());
     pt.updatedAt = new Date().toISOString();
 
     state.completionsLog.push({
@@ -1082,7 +1108,7 @@ const ctx = {
       .split('-')
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join(' ');
-    const logSeed = bin.snippets.map((s) => `${s.capturedAt.slice(0, 10)}:\n${s.text}`).join('\n\n');
+    const logSeed = bin.snippets.map((s) => `${formatYmdDot(s.capturedAt, getAppTz())}:\n${s.text}`).join('\n\n');
 
     const proj = await createTemplateProject({
       title,
@@ -1154,6 +1180,9 @@ async function createTemplateProject({ title, category, primaryTag, dueAt, prior
   const id = `PT-${101 + state.projects.length}`;
   const minRank = state.projects.reduce((m, p) => Math.min(m, p.lexorank || 1000), 1000);
   const nowIso = getRefIso();
+  const tz = getAppTz();
+  const dueDot = dueAt ? formatYmdDot(dueAt, tz, getRefNowMs()) : null;
+  const dateDot = formatYmdDot(nowIso, tz);
   const project = {
     id,
     title,
@@ -1163,16 +1192,17 @@ async function createTemplateProject({ title, category, primaryTag, dueAt, prior
     status: 'active',
     priority: Number(priority) || 0.5,
     manualBoost: 0,
-    dueAt: dueAt || null,
+    dueAt: dueDot,
     lexorank: minRank - 1000,
     docId: '',
     docUrl: `https://docs.google.com/document/d/demo-${slug}/edit`,
     links: [{ type: 'gdoc', label: `${title} (4-Tab Doc)`, url: `https://docs.google.com/document/d/demo-${slug}/edit` }],
     createdAt: nowIso,
+    updatedAt: new Date().toISOString(),
     tabs: {
-      Summary: `Category: ${category}\nTags: #${slug}\nStatus: Active${dueAt ? `\nDue: ${dueAt}` : ''}\n\n${summary || 'Conceptual overview & goals.'}`,
+      Summary: `Category: ${category}\nTags: #${slug}\nStatus: Active${dueDot ? `\nDue: ${dueDot}` : ''}\n\n${summary || 'Conceptual overview & goals.'}`,
       Milestones: `- [ ] Define first concrete next step [15m]`,
-      Log: initialLog || `${nowIso.slice(0, 10)}: Cloned from Project_Template.gdoc (Summary · Milestones · Log · Research).`,
+      Log: initialLog || `${dateDot}: Cloned from Project_Template.gdoc (Summary · Milestones · Log · Research).`,
       Research: `Reference links & open questions:`
     }
   };
@@ -1264,7 +1294,7 @@ async function handleQuickCaptureSubmit(e) {
   if (!raw) return;
 
   const parsed = parseQuickCapture(raw, state);
-  const dateStamp = getRefIso().slice(0, 10);
+  const dateStamp = formatYmdDot(getRefNowMs(), getAppTz());
 
   if (parsed.kind === 'new_project') {
     document.getElementById('dlg-capture').close();
@@ -1415,11 +1445,12 @@ function renderTimeMachineBody() {
   body.innerHTML = batches
     .map((b) => {
       const isReverted = Boolean(b.revertedAt);
+      const bucketLabel = `${formatYmdDot(b.hourBucket, getAppTz())} ${formatZonedTime(Date.parse(b.hourBucket), getAppTz())}`;
       return `
         <div class="batch-card" style="opacity:${isReverted ? 0.55 : 1}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
             <div>
-              <strong>Hour Bucket: ${esc(b.hourBucket.replace('T', ' '))}</strong>
+              <strong>Hour Bucket: ${esc(bucketLabel)}</strong>
               <span class="badge ${b.sealed ? '' : 'badge-accent'}" style="margin-left:6px">
                 ${isReverted ? 'Reverted' : b.sealed ? 'Sealed Checkpoint' : 'Active 1-Hr Window'}
               </span>
@@ -1481,7 +1512,7 @@ function setupGlobalEvents() {
     persistAndRender(
       state.settings.useDemoDate
         ? 'Switched to 2026.06.12 scenario date'
-        : `Switched to live clock (${new Date().toISOString().slice(0, 10)})`,
+        : `Switched to live clock (${formatYmdDot(Date.now(), getAppTz())})`,
       { skipAutoPush: true }
     );
   });
@@ -1601,8 +1632,9 @@ function setupGlobalEvents() {
 
 async function init() {
   state = (await loadState()) || createSeedState();
-  // Ensure new Path A settings fields exist for users upgrading from earlier local IndexedDB state
+  // Ensure new settings fields exist for users upgrading from earlier local IndexedDB state
   state.settings = {
+    timeZone: DEFAULT_TIME_ZONE,
     webAppUrl: '',
     syncToken: '',
     phoneAppUrl: '',
@@ -1611,6 +1643,7 @@ async function init() {
     remoteMeta: null,
     ...state.settings
   };
+  repairCorruptedDates(state);
 
   // Handle 1-scan Phone Pairing QR (#pair=...) and immediately scrub credentials from URL bar
   const paired = parsePairingHash(window.location.hash);

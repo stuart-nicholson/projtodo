@@ -1,12 +1,13 @@
 // 4-Tab Project Doc Workbench Modal (Summary | Milestones | Log | Research + Metrics)
 
 import { CATEGORY_COLORS, computeProjectMetrics, computeTextDiffMagnitude } from '../scoring.js';
-import { esc, formatDuration, formatShortDate } from '../ui.js';
+import { DEFAULT_TIME_ZONE, esc, formatDuration, formatShortDate, formatYmdDot } from '../ui.js';
 
 let activeTab = 'Summary';
 
 export function renderProjectWorkbench(container, projectId, ctx) {
   const { state, refNowMs } = ctx;
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const project = state.projects.find((p) => p.id === projectId);
   if (!project) return;
 
@@ -118,7 +119,7 @@ export function renderProjectWorkbench(container, projectId, ctx) {
               <div class="card">
                 <h3 class="card-title" style="margin-bottom:8px">Bubble-Up Signal Breakdown</h3>
                 <div class="row-list small">
-                  <div class="row-item"><span>Due Date Urgency</span><strong>${Math.round(metrics.urgency * 100)}% (${formatShortDate(metrics.earliestDueIso, refNowMs)})</strong></div>
+                  <div class="row-item"><span>Due Date Urgency</span><strong>${Math.round(metrics.urgency * 100)}% (${formatShortDate(metrics.earliestDueIso, refNowMs, tz)})</strong></div>
                   <div class="row-item"><span>Manual Priority + Boost</span><strong>${Math.round(metrics.manual * 100)}%</strong></div>
                   <div class="row-item"><span>Attention (Opens &amp; Dwell)</span><strong>${Math.round(metrics.attention * 100)}%</strong></div>
                   <div class="row-item"><span>Size-Weighted Recency</span><strong>${Math.round(metrics.recency * 100)}% (wAge ${metrics.weightedAgeDays}d)</strong></div>
@@ -170,7 +171,7 @@ export function renderProjectWorkbench(container, projectId, ctx) {
                           (h) => `
                             <div class="row-item">
                               <span>${esc(h.summary)}</span>
-                              <span class="badge">w=${h.changeWeight} · ${h.timestamp.slice(0, 10)}</span>
+                              <span class="badge">w=${h.changeWeight} · ${formatYmdDot(h.timestamp, tz, refNowMs)}</span>
                             </div>
                           `
                         )

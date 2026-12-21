@@ -1,7 +1,7 @@
 // Projects List with 4-Level Semantic Zoom, Bubble-Up Presets, Drag-and-Drop & Alt+Shift Keyboard Reorder
 
 import { CATEGORY_COLORS, WEIGHT_PRESETS, computeProjectMetrics } from '../scoring.js';
-import { esc, formatDuration, formatShortDate } from '../ui.js';
+import { DEFAULT_TIME_ZONE, esc, formatDuration, formatShortDate } from '../ui.js';
 
 let draggedProjectId = null;
 
@@ -22,6 +22,7 @@ export function getOrderedProjects(state, refNowMs) {
 
 export function renderProjectsView(container, ctx) {
   const { state, refNowMs, selectedProjectId } = ctx;
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const zoom = state.settings.zoomLevel ?? 1;
   const preset = state.settings.scorePreset || 'balanced';
   const ordered = getOrderedProjects(state, refNowMs);
@@ -111,7 +112,7 @@ export function renderProjectsView(container, ctx) {
                   <span class="badge">${metrics.percentComplete}% (${metrics.doneItems}/${metrics.totalItems})</span>
                   ${
                     metrics.earliestDueIso
-                      ? `<span class="badge ${metrics.daysUntilDue <= 5 ? 'badge-danger' : 'badge-warn'}">${formatShortDate(metrics.earliestDueIso, refNowMs)}</span>`
+                      ? `<span class="badge ${metrics.daysUntilDue <= 5 ? 'badge-danger' : 'badge-warn'}">${formatShortDate(metrics.earliestDueIso, refNowMs, tz)}</span>`
                       : ''
                   }
                   <div

@@ -1,15 +1,16 @@
 // Rich Realistic Demo Dataset anchored to Friday, 2026-06-12
 
-export const DEMO_REF_ISO = '2026-06-12T09:15:00-04:00';
+export const DEMO_REF_ISO = '2026-06-12T09:15:00-07:00';
 
 export function createSeedState() {
   const refMs = Date.parse(DEMO_REF_ISO);
   const daysAgo = (d) => new Date(refMs - d * 86400000).toISOString();
-  const daysFromNow = (d) => new Date(refMs + d * 86400000).toISOString().slice(0, 10);
+  const daysFromNow = (d) => new Date(refMs + d * 86400000).toISOString().slice(0, 10).replace(/-/g, '.');
 
   return {
     settings: {
       theme: 'dark',
+      timeZone: 'America/Los_Angeles',
       useDemoDate: true,
       demoDateIso: DEMO_REF_ISO,
       scorePreset: 'balanced',
@@ -439,7 +440,7 @@ export function createSeedState() {
     ],
 
     // Chronological Journal_Inbox.gdoc (ready to test the Scraper/Router!)
-    journalText: `### 2026-06-12
+    journalText: `### 2026.06.12
 
 Need to check if we have a spare Canadian tire pressure gauge before driving north #canada-trip
 

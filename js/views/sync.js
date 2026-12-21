@@ -2,7 +2,7 @@
 
 import { exportAsPortableJson, exportProjectsCsv } from '../db.js';
 import { isSyncConfigured } from '../googleSync.js';
-import { APP_VERSION, esc, SW_CACHE_VERSION } from '../ui.js';
+import { APP_VERSION, DEFAULT_TIME_ZONE, esc, formatZonedTime, SW_CACHE_VERSION, TIME_ZONE_OPTIONS } from '../ui.js';
 
 let showToken = false;
 
@@ -11,6 +11,11 @@ export function renderSyncView(container, ctx) {
   const configured = isSyncConfigured(state.settings);
   const busy = syncStatus.busy;
   const meta = state.settings.remoteMeta;
+  const currentTz = state.settings.timeZone || DEFAULT_TIME_ZONE;
+  const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULT_TIME_ZONE;
+  const tzList = TIME_ZONE_OPTIONS.some((o) => o.value === currentTz)
+    ? TIME_ZONE_OPTIONS
+    : [{ value: currentTz, label: `Custom (${currentTz})` }, ...TIME_ZONE_OPTIONS];
 
   container.innerHTML = `
     <div class="toolbar">
@@ -65,6 +70,23 @@ export function renderSyncView(container, ctx) {
               </div>
             </label>
 
+            <label class="field">
+              <span>App Time Zone (default: Pacific Time — PST/PDT · dates displayed as <code>yyyy.mm.dd</code>)</span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <select id="cfg-timezone" class="select" style="flex:1;min-width:220px">
+                  ${tzList
+                    .map(
+                      (opt) =>
+                        `<option value="${esc(opt.value)}" ${currentTz === opt.value ? 'selected' : ''}>${esc(opt.label)}</option>`
+                    )
+                    .join('')}
+                </select>
+                <button type="button" id="btn-use-browser-tz" class="btn btn-sm btn-secondary" title="Set to browser timezone (${esc(browserTz)})">
+                  Use Device (${esc(browserTz.split('/').pop())})
+                </button>
+              </div>
+            </label>
+
             <label class="inline-check">
               <input type="checkbox" id="cfg-auto-push" ${state.settings.autoPush !== false ? 'checked' : ''} />
               <span>Automatically push local edits to <code>ProjTodo_Master.gsheet</code> (debounced 2.5s; stays offline-safe in IndexedDB)</span>
@@ -81,7 +103,7 @@ export function renderSyncView(container, ctx) {
           <div class="card-header">
             <h2 class="card-title">⚡ Live Two-Way Sync Actions</h2>
             <span class="muted small">
-              ${state.settings.lastSyncedAt ? `Last sync: ${new Date(state.settings.lastSyncedAt).toLocaleTimeString()}` : 'Not synced yet'}
+              ${state.settings.lastSyncedAt ? `Last sync: ${formatZonedTime(Date.parse(state.settings.lastSyncedAt), currentTz)}` : 'Not synced yet'}
             </span>
           </div>
 
@@ -247,12 +269,26 @@ export function renderSyncView(container, ctx) {
     renderSyncView(container, ctx);
   });
 
+  container.querySelector('#btn-use-browser-tz')?.addEventListener('click', () => {
+    const sel = container.querySelector('#cfg-timezone');
+    if (sel) {
+      if (![...sel.options].some((o) => o.value === browserTz)) {
+        const opt = document.createElement('option');
+        opt.value = browserTz;
+        opt.textContent = `Device (${browserTz})`;
+        sel.prepend(opt);
+      }
+      sel.value = browserTz;
+    }
+  });
+
   container.querySelector('#sync-config-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     state.settings.webAppUrl = container.querySelector('#cfg-webapp-url').value.trim();
     state.settings.syncToken = container.querySelector('#cfg-sync-token').value.trim();
+    state.settings.timeZone = container.querySelector('#cfg-timezone').value || DEFAULT_TIME_ZONE;
     state.settings.autoPush = container.querySelector('#cfg-auto-push').checked;
-    ctx.persistAndRender('Saved Path A Apps Script connection settings', { skipAutoPush: true });
+    ctx.persistAndRender(`Saved settings (Time Zone: ${state.settings.timeZone})`, { skipAutoPush: true });
   });
 
   container.querySelector('#btn-gas-ping')?.addEventListener('click', () => ctx.testGoogleConnection());

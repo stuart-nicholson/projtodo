@@ -1,5 +1,7 @@
 // Local-First IndexedDB Persistence + Portable JSON/CSV Export
 
+import { DEFAULT_TIME_ZONE, formatYmdDot } from './ui.js';
+
 const DB_NAME = 'projtodo_prototype_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'state_store';
@@ -65,11 +67,12 @@ export async function clearState() {
 }
 
 export function exportAsPortableJson(state) {
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `ProjTodo_Portable_${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = `ProjTodo_Portable_${formatYmdDot(Date.now(), tz)}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -80,6 +83,7 @@ function csvEscape(v) {
 }
 
 export function exportProjectsCsv(state) {
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const headers = ['project_id', 'title', 'category', 'tags', 'status', 'priority', 'due_at', 'lexorank', 'doc_url', 'created_at'];
   const rows = [headers.join(',')];
   for (const p of state.projects) {
@@ -91,7 +95,7 @@ export function exportProjectsCsv(state) {
         (p.tags || []).join(';'),
         p.status,
         p.priority,
-        p.dueAt || '',
+        p.dueAt ? formatYmdDot(p.dueAt, tz) : '',
         p.lexorank,
         p.docUrl || '',
         p.createdAt
@@ -104,7 +108,7 @@ export function exportProjectsCsv(state) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `ProjTodo_Projects_Sheet_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = `ProjTodo_Projects_Sheet_${formatYmdDot(Date.now(), tz)}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

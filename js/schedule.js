@@ -1,49 +1,56 @@
-// Recurrence Calculator (Completion-Anchored & Calendar-Anchored) + Calendar Free-Gap Finder
+// Recurrence Calculator (Timezone-Safe, yyyy.mm.dd) + Calendar Free-Gap Finder
+
+import { DEFAULT_TIME_ZONE, getZonedParts } from './ui.js';
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function utcDateToDot(utcMs) {
+  const d = new Date(utcMs);
+  return `${d.getUTCFullYear()}.${pad2(d.getUTCMonth() + 1)}.${pad2(d.getUTCDate())}`;
+}
+
 /**
- * Computes the next due date (YYYY-MM-DD) for a periodic task after completion or creation.
+ * Computes the next due date (`yyyy.mm.dd`) for a periodic task in `timeZone`.
  * Supports:
- *  - recurMode = 'after_completion': refNowMs + cadenceDays
- *  - recurMode = 'monthly_day': next occurrence of `dayOfMonth` (1..28/31) strictly after ref date
+ *  - recurMode = 'after_completion': ref calendar date + cadenceDays
+ *  - recurMode = 'monthly_day': next occurrence of `dayOfMonth` (1..31) strictly after ref date
  *  - recurMode = 'weekly_day': next occurrence of `dayOfWeek` (0=Sun..6=Sat) strictly after ref date
  */
-export function computeNextPeriodicDue(pt, refNowMs) {
-  const base = new Date(refNowMs);
-  base.setHours(12, 0, 0, 0);
+export function computeNextPeriodicDue(pt, refNowMs, timeZone = DEFAULT_TIME_ZONE) {
+  const p = getZonedParts(refNowMs, timeZone);
+  const baseUtc = Date.UTC(p.year, p.month - 1, p.day);
+  const baseDow = new Date(baseUtc).getUTCDay();
   const mode = pt.recurMode || 'after_completion';
 
   if (mode === 'weekly_day') {
-    const targetDow = Number.isInteger(pt.dayOfWeek) ? pt.dayOfWeek : base.getDay();
-    let delta = (targetDow - base.getDay() + 7) % 7;
+    const targetDow = Number.isInteger(pt.dayOfWeek) ? pt.dayOfWeek : baseDow;
+    let delta = (targetDow - baseDow + 7) % 7;
     if (delta === 0) delta = 7;
-    const next = new Date(base.getTime() + delta * 86400000);
-    return next.toISOString().slice(0, 10);
+    return utcDateToDot(baseUtc + delta * 86400000);
   }
 
   if (mode === 'monthly_day') {
-    const dom = Math.max(1, Math.min(31, Number(pt.dayOfMonth) || base.getDate()));
-    let year = base.getFullYear();
-    let month = base.getMonth();
-    // Advance to next month if today is already >= dom
-    if (base.getDate() >= dom) {
+    const dom = Math.max(1, Math.min(31, Number(pt.dayOfMonth) || p.day));
+    let year = p.year;
+    let month = p.month - 1; // 0..11
+    if (p.day >= dom) {
       month += 1;
       if (month > 11) {
         month = 0;
         year += 1;
       }
     }
-    const maxDayInMonth = new Date(year, month + 1, 0).getDate();
+    const maxDayInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
     const clampedDay = Math.min(dom, maxDayInMonth);
-    const next = new Date(year, month, clampedDay, 12, 0, 0);
-    return next.toISOString().slice(0, 10);
+    return `${year}.${pad2(month + 1)}.${pad2(clampedDay)}`;
   }
 
-  // Default: completion-anchored cadenceDays
   const cadence = Math.max(1, Number(pt.cadenceDays) || 7);
-  const next = new Date(base.getTime() + cadence * 86400000);
-  return next.toISOString().slice(0, 10);
+  return utcDateToDot(baseUtc + cadence * 86400000);
 }
 
 export function describePeriodicRule(pt) {
@@ -74,12 +81,11 @@ function minToHhmm(totalMin) {
 }
 
 /**
- * Computes free time gaps across today's scheduled calendarEvents (from current clock through 21:00).
- * Returns [{ startMin, endMin, durationMin, startStr, endStr, beforeEventTitle }]
+ * Computes free time gaps across today's scheduled calendarEvents in `timeZone` (from current clock through 21:00).
  */
-export function computeCalendarFreeGaps(calendarEvents, refNowMs) {
-  const now = new Date(refNowMs);
-  const nowMin = Math.max(7 * 60, Math.min(20 * 60, now.getHours() * 60 + now.getMinutes()));
+export function computeCalendarFreeGaps(calendarEvents, refNowMs, timeZone = DEFAULT_TIME_ZONE) {
+  const p = getZonedParts(refNowMs, timeZone);
+  const nowMin = Math.max(7 * 60, Math.min(20 * 60, p.hour * 60 + p.minute));
   const dayEndMin = 21 * 60;
 
   const busy = (calendarEvents || [])
@@ -91,7 +97,6 @@ export function computeCalendarFreeGaps(calendarEvents, refNowMs) {
     .filter((b) => b.start !== null && b.end !== null && b.end > b.start && b.end > nowMin)
     .sort((a, b) => a.start - b.start);
 
-  // Merge overlapping busy intervals
   const merged = [];
   for (const iv of busy) {
     if (merged.length === 0 || iv.start > merged[merged.length - 1].end) {

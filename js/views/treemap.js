@@ -1,7 +1,7 @@
 // Interactive Portfolio Treemap & Waffle Chart Explorer
 
 import { CATEGORY_COLORS, computeProjectMetrics, heatColor, tagColor } from '../scoring.js';
-import { esc, formatShortDate } from '../ui.js';
+import { DEFAULT_TIME_ZONE, esc, formatShortDate } from '../ui.js';
 
 let layoutMode = 'treemap'; // 'treemap' | 'waffle'
 let colorBy = 'category'; // category | tag | due | percent | priority | touches30d | touches365d | recency
@@ -90,6 +90,7 @@ function getTileWeight(metrics) {
 
 export function renderTreemapView(container, ctx) {
   const { state, refNowMs } = ctx;
+  const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
 
   const categories = ['All', ...new Set(state.projects.map((p) => p.category))];
   const allTags = ['All', ...new Set(state.projects.flatMap((p) => p.tags || [p.primaryTag]).filter(Boolean))];
@@ -124,7 +125,7 @@ export function renderTreemapView(container, ctx) {
 
   const metricPill = (m) => {
     if (colorBy === 'percent') return `${m.percentComplete}% complete`;
-    if (colorBy === 'due') return formatShortDate(m.earliestDueIso, refNowMs);
+    if (colorBy === 'due') return formatShortDate(m.earliestDueIso, refNowMs, tz);
     if (colorBy === 'touches30d') return `${m.touches30d} edits (30d)`;
     if (colorBy === 'touches365d') return `${m.touches365d} edits (1y)`;
     if (colorBy === 'recency') return `wAge ${m.weightedAgeDays}d`;
