@@ -1,6 +1,7 @@
 // Interactive Portfolio Treemap & Waffle Chart Explorer
 
-import { CATEGORY_COLORS, computeProjectMetrics, heatColor, tagColor } from '../scoring.js';
+import { getAllHubs, getHubBadgeLabel, isSharedItem, PERSONAL_HUB_ID } from '../hubs.js';
+import { computeProjectMetrics, getCategoryColor, getCategoryMap, heatColor, tagColor } from '../scoring.js';
 import { DEFAULT_TIME_ZONE, esc, formatShortDate } from '../ui.js';
 
 let layoutMode = 'treemap'; // 'treemap' | 'waffle'
@@ -9,6 +10,7 @@ let sizeBy = 'score'; // score | equal | staleness | docChars | effort
 let filterCategory = 'All';
 let filterTag = 'All';
 let filterWindow = 'all'; // all | due14 | dormant30 | active
+let filterScope = 'all'; // all | personal | shared | <hubId>
 
 /**
  * Clean binary-split squarified treemap layout (returns x, y, w, h in percentages 0..100).
@@ -49,10 +51,10 @@ function layoutTreemap(items, x = 0, y = 0, w = 100, h = 100) {
   }
 }
 
-function getTileColor(project, metrics) {
+function getTileColor(project, metrics, state) {
   switch (colorBy) {
     case 'category':
-      return CATEGORY_COLORS[project.category] || '#2563eb';
+      return getCategoryColor(project.category, state);
     case 'tag':
       return tagColor(project.primaryTag || project.tags?.[0] || project.id);
     case 'due':
@@ -92,8 +94,10 @@ export function renderTreemapView(container, ctx) {
   const { state, refNowMs } = ctx;
   const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
 
-  const categories = ['All', ...new Set(state.projects.map((p) => p.category))];
+  const catMap = getCategoryMap(state);
+  const categories = ['All', ...Object.keys(catMap)];
   const allTags = ['All', ...new Set(state.projects.flatMap((p) => p.tags || [p.primaryTag]).filter(Boolean))];
+  const allHubs = getAllHubs(state);
 
   const enriched = state.projects
     .map((project) => ({
@@ -101,6 +105,10 @@ export function renderTreemapView(container, ctx) {
       metrics: computeProjectMetrics(project, state, refNowMs, state.settings.scorePreset)
     }))
     .filter(({ project, metrics }) => {
+      const pHub = project.hubId || PERSONAL_HUB_ID;
+      if (filterScope === 'personal' && pHub !== PERSONAL_HUB_ID) return false;
+      if (filterScope === 'shared' && pHub === PERSONAL_HUB_ID) return false;
+      if (filterScope !== 'all' && filterScope !== 'personal' && filterScope !== 'shared' && pHub !== filterScope) return false;
       if (filterCategory !== 'All' && project.category !== filterCategory) return false;
       if (
         filterTag !== 'All' &&
@@ -117,7 +125,7 @@ export function renderTreemapView(container, ctx) {
     .map((item) => ({
       ...item,
       weight: getTileWeight(item.metrics),
-      color: getTileColor(item.project, item.metrics)
+      color: getTileColor(item.project, item.metrics, state)
     }))
     .sort((a, b) => b.weight - a.weight);
 
@@ -170,6 +178,15 @@ export function renderTreemapView(container, ctx) {
       </div>
 
       <div class="toolbar-group">
+        <select id="tm-filter-scope" class="select" aria-label="Filter by workspace scope">
+          <option value="all" ${filterScope === 'all' ? 'selected' : ''}>Scope: All</option>
+          <option value="personal" ${filterScope === 'personal' ? 'selected' : ''}>🔒 Personal Only</option>
+          <option value="shared" ${filterScope === 'shared' ? 'selected' : ''}>👥 Shared Only</option>
+          ${allHubs
+            .filter((h) => h.id !== PERSONAL_HUB_ID)
+            .map((h) => `<option value="${esc(h.id)}" ${filterScope === h.id ? 'selected' : ''}>👥 ${esc(h.label)}</option>`)
+            .join('')}
+        </select>
         <select id="tm-filter-cat" class="select" aria-label="Filter by category">
           ${categories.map((c) => `<option value="${esc(c)}" ${filterCategory === c ? 'selected' : ''}>Category: ${esc(c)}</option>`).join('')}
         </select>
@@ -182,6 +199,7 @@ export function renderTreemapView(container, ctx) {
           <option value="dormant30" ${filterWindow === 'dormant30' ? 'selected' : ''}>Dormant > 30d (Revisit!)</option>
           <option value="active" ${filterWindow === 'active' ? 'selected' : ''}>Active Only</option>
         </select>
+        <button id="btn-tm-categories" class="btn btn-sm btn-secondary" title="Add, rename, recolor, or delete categories">🎨 Categories</button>
       </div>
     </div>
 
@@ -203,6 +221,7 @@ export function renderTreemapView(container, ctx) {
                     <div>
                       <div class="treemap-tile-meta" style="margin-bottom:4px">
                         <span>${esc(project.category)}</span>
+                        ${isSharedItem(project) ? `<span>👥 ${esc(getHubBadgeLabel(state, project.hubId))}</span>` : ''}
                         <span>#${esc(project.primaryTag)}</span>
                       </div>
                       <div class="treemap-tile-title">${esc(project.title)}</div>
@@ -232,6 +251,7 @@ export function renderTreemapView(container, ctx) {
                     <div>
                       <div class="treemap-tile-meta" style="margin-bottom:5px">
                         <span>${esc(project.category)}</span>
+                        ${isSharedItem(project) ? `<span>👥 ${esc(getHubBadgeLabel(state, project.hubId))}</span>` : ''}
                         <span>#${esc(project.primaryTag)}</span>
                       </div>
                       <div class="treemap-tile-title">${esc(project.title)}</div>
@@ -254,7 +274,7 @@ export function renderTreemapView(container, ctx) {
       <strong>Legend (${esc(colorBy)}):</strong>
       ${
         colorBy === 'category'
-          ? Object.entries(CATEGORY_COLORS)
+          ? Object.entries(catMap)
               .map(
                 ([cat, col]) =>
                   `<span class="legend-swatch"><span class="legend-dot" style="background:${col}"></span>${esc(cat)}</span>`
@@ -285,6 +305,11 @@ export function renderTreemapView(container, ctx) {
     renderTreemapView(container, ctx);
   });
 
+  container.querySelector('#tm-filter-scope')?.addEventListener('change', (e) => {
+    filterScope = e.target.value;
+    renderTreemapView(container, ctx);
+  });
+
   container.querySelector('#tm-filter-cat')?.addEventListener('change', (e) => {
     filterCategory = e.target.value;
     renderTreemapView(container, ctx);
@@ -298,6 +323,10 @@ export function renderTreemapView(container, ctx) {
   container.querySelector('#tm-filter-win')?.addEventListener('change', (e) => {
     filterWindow = e.target.value;
     renderTreemapView(container, ctx);
+  });
+
+  container.querySelector('#btn-tm-categories')?.addEventListener('click', () => {
+    ctx.openCategoriesManager();
   });
 
   container.querySelectorAll('[data-open-project]').forEach((btn) =>

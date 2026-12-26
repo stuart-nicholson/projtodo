@@ -1,7 +1,8 @@
 // Today Command Center View (2026.06.12 Bento Dashboard + Free-Gap Matcher + Full In-App CRUD)
 
+import { getHubBadgeLabel, getUserDisplayName, isDriMine, isSharedItem } from '../hubs.js';
 import { computeCalendarFreeGaps, describePeriodicRule } from '../schedule.js';
-import { CATEGORY_COLORS, computeProjectMetrics, daysBetween } from '../scoring.js';
+import { computeProjectMetrics, daysBetween, getCategoryColor } from '../scoring.js';
 import {
   calendarDaysDiff,
   DEFAULT_TIME_ZONE,
@@ -119,7 +120,7 @@ export function renderTodayView(container, ctx) {
         <section class="card">
           <div class="card-header">
             <h2 class="card-title">📅 Today's Schedule, Kids Dropoff/Pickup &amp; Dual Alarms</h2>
-            <span class="muted small">Selective alarms only when DRI = Me</span>
+            <span class="muted small">Selective alarms only when DRI = ${esc(getUserDisplayName(state))}</span>
           </div>
           <div>
             ${
@@ -132,11 +133,11 @@ export function renderTodayView(container, ctx) {
                       const missingPick = isKids && ev.pickupDri === 'Unassigned';
                       const hasMissing = missingDrop || missingPick;
                       const startAlarm =
-                        ev.dropoffDri === 'Me' && ev.remindBeforeStartMin > 0
+                        isDriMine(ev.dropoffDri, state) && ev.remindBeforeStartMin > 0
                           ? subtractMinutesFromHHMM(ev.startTime, ev.remindBeforeStartMin)
                           : null;
                       const endAlarm =
-                        ev.pickupDri === 'Me' && ev.remindBeforeEndMin > 0
+                        isDriMine(ev.pickupDri, state) && ev.remindBeforeEndMin > 0
                           ? subtractMinutesFromHHMM(ev.endTime, ev.remindBeforeEndMin)
                           : null;
 
@@ -237,7 +238,7 @@ export function renderTodayView(container, ctx) {
                             <div>
                               <div class="row-title">${esc(t.title)}</div>
                               <div class="muted small">
-                                <span style="color:${CATEGORY_COLORS[proj?.category] || '#3b82f6'}">●</span>
+                                <span style="color:${getCategoryColor(proj?.category, state)}">●</span>
                                 ${esc(proj?.title || 'Inbox')}
                                 · <strong>${t.activeMin}m active</strong>
                                 ${t.passiveMin ? ` + ${formatDuration(t.passiveMin)} unattended` : ''}
@@ -274,7 +275,7 @@ export function renderTodayView(container, ctx) {
             ${scoredProjects
               .slice(0, 6)
               .map(({ project, metrics }) => {
-                const bg = CATEGORY_COLORS[project.category] || '#2563eb';
+                const bg = getCategoryColor(project.category, state);
                 const reason =
                   metrics.daysUntilDue !== null && metrics.daysUntilDue <= 14
                     ? `Due in ${Math.max(0, Math.round(metrics.daysUntilDue))}d`
@@ -284,7 +285,7 @@ export function renderTodayView(container, ctx) {
                 return `
                   <button class="mini-tile" style="background:${bg}" data-open-project="${project.id}">
                     <div style="display:flex;justify-content:space-between;gap:6px;width:100%">
-                      <small>${esc(project.category)}</small>
+                      <small>${esc(project.category)}${isSharedItem(project) ? ` · 👥 ${esc(getHubBadgeLabel(state, project.hubId))}` : ''}</small>
                       <small>${Math.round(metrics.score * 100)} pts</small>
                     </div>
                     <strong>${esc(project.title)}</strong>

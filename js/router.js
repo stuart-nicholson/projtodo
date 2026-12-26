@@ -202,6 +202,7 @@ export function runJournalRouter(state, { mode = 'stamp', refDateIso } = {}) {
   const routedHashSet = new Set((state.routedBlocks || []).map((r) => r.hash));
   const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const dateStamp = formatYmdDot(refDateIso || Date.now(), tz);
+  const actorName = state.settings?.userProfile?.displayName || 'Me';
 
   const summary = {
     routedToProjects: [],
@@ -249,7 +250,10 @@ export function runJournalRouter(state, { mode = 'stamp', refDateIso } = {}) {
         : 'Log';
 
       const oldTabText = targetProject.tabs[targetTab] || '';
-      const entry = `\n\n--- ${dateStamp} (from Journal) ---\n${cleanBody}`;
+      const fromLabel = targetProject.hubId && targetProject.hubId !== 'personal'
+        ? `${dateStamp} (from ${actorName}'s Journal)`
+        : `${dateStamp} (from Journal)`;
+      const entry = `\n\n--- ${fromLabel} ---\n${cleanBody}`;
       const newTabText = (oldTabText + entry).trim();
       const diff = computeTextDiffMagnitude(oldTabText, newTabText);
 

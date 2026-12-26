@@ -59,6 +59,14 @@ Then open **http://localhost:8080** in Chrome (or install it as a PWA on Chrome 
 8. Open ProjTodo → **☁ COTS Sync**, paste your Web App URL + `SYNC_TOKEN`, click **Save Connection**, then **1. Test Connection (Ping)**!
    - Click **↑ Push Local State → Google Sheets** to seed your live Sheet (uses multi-device **Row-Level LWW Merge + Additive Logs**), **↓ Pull from Google** to load live Docs/Calendar, **☑ Sync Google Tasks (Groceries)** for two-way shopping lists, or **📱 Phone QR Setup** to pair your Android phone in one scan.
 9. *(Optional — Multi-Inbox GTD Emails)*: Deploy [`apps-script/GmailCollector.gs`](./apps-script/GmailCollector.gs) in each Gmail account (Personal, Work) sharing Editor access to `ProjTodo_Master` and run `installCollectorTrigger()`.
-10. *(Optional — Install on Android)*: Push this static folder to GitHub Pages or drop it on Netlify Drop (HTTPS), scan the QR code from **☁ COTS Sync → 📱 Phone QR Setup**, and tap **⋮ → Install app**.
+10. *(Optional — Install on Android)*: Push this static folder to GitHub Pages or drop it on Netlify Drop (HTTPS), scan the QR code from **☁ COTS Sync → 📱 My Phone QR**, and tap **⋮ → Install app**.
+
+## Multi-User Shared Projects (Federated Hubs — Option A)
+
+1. Keep your private projects, `Journal_Inbox`, Gmail GTD, Friends, and personal priority ordering (`User_Project_Prefs`) in your **Personal Hub**.
+2. To share projects with family or teammates, create a second Google Sheet (e.g., `Family_ProjTodo`) inside a shared Google Drive folder, paste [`apps-script/Code.gs`](./apps-script/Code.gs), run `bootstrapWorkspace()`, and deploy it as a Web App.
+3. In ProjTodo → **☁ COTS Sync → 👥 Shared Hubs**, click **`+ Connect Shared Hub`** to attach it.
+4. Click **`📱 Invite QR`** on that Shared Hub to mint a dedicated, revocable collaborator token (`TOKENS_MAP`) and display a `#join=` QR code — scanning it adds *only* that Shared Hub to your collaborator's phone without exposing your Personal Hub.
+5. Every concurrent write is serialized with Apps Script `LockService`, shared `Log` entries support concurrency-safe append-only notes, drag-and-drop order on shared projects saves privately to each user's `User_Project_Prefs`, and Kids Calendar pickup alarms match your configured Display Name (`MY_DRI_NAME`).
 
 > **Security Note:** Never commit your Web App URL or `SYNC_TOKEN` to a git repository—enter them only inside the browser's **COTS Sync** tab (persisted locally in IndexedDB).

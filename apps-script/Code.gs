@@ -26,27 +26,40 @@ const DEFAULTS = {
   GROCERIES_TASKLIST_TITLE: 'ProjTodo Groceries'
 };
 
+const DEFAULT_CATEGORIES_SEED = [
+  ['CAT-1', 'Hardware', '#2563eb', 1],
+  ['CAT-2', 'Home', '#059669', 2],
+  ['CAT-3', 'Work', '#7c3aed', 3],
+  ['CAT-4', 'Travel', '#0891b2', 4],
+  ['CAT-5', 'Family', '#db2777', 5],
+  ['CAT-6', 'Learning', '#d97706', 6],
+  ['CAT-7', 'Personal', '#4f46e5', 7]
+];
+
 const SHEET_SCHEMAS = {
+  Categories: ['id', 'name', 'color', 'sortOrder', 'updatedAt', 'deletedAt'],
   Projects: [
     'id', 'title', 'category', 'primaryTag', 'tagsJson', 'status',
-    'priority', 'manualBoost', 'dueAt', 'lexorank', 'docId', 'docUrl', 'linksJson', 'createdAt', 'updatedAt', 'deletedAt'
+    'priority', 'manualBoost', 'dueAt', 'lexorank', 'docId', 'docUrl', 'linksJson',
+    'ownerId', 'updatedBy', 'createdAt', 'updatedAt', 'deletedAt'
   ],
+  User_Project_Prefs: ['projectId', 'lexorank', 'manualBoost', 'personalPriority', 'updatedAt'],
   Tasks: [
     'id', 'projectId', 'title', 'status', 'activeMin', 'passiveMin',
-    'executionMode', 'dueAt', 'lexorank', 'externalTaskId', 'updatedAt', 'deletedAt'
+    'executionMode', 'dueAt', 'lexorank', 'assignee', 'updatedBy', 'externalTaskId', 'updatedAt', 'deletedAt'
   ],
   Pantry_Items: [
     'id', 'name', 'category', 'state', 'lastBoughtAt', 'medianCycleDays', 'externalTaskId', 'updatedAt', 'deletedAt'
   ],
   Periodic_Tasks: [
     'id', 'title', 'recurMode', 'dayOfWeek', 'dayOfMonth', 'cadenceDays',
-    'leadWindowDays', 'nextDueAt', 'lastCompletedAt', 'updatedAt', 'deletedAt'
+    'leadWindowDays', 'nextDueAt', 'lastCompletedAt', 'assignee', 'updatedBy', 'updatedAt', 'deletedAt'
   ],
   Nags: ['id', 'title', 'done', 'createdAt', 'updatedAt', 'deletedAt'],
   Flagged_Emails: ['id', 'account', 'from', 'subject', 'receivedAt', 'url', 'done', 'updatedAt'],
   Friends: ['id', 'name', 'email', 'targetCadenceDays', 'lastContactedAt', 'note', 'updatedAt', 'deletedAt'],
-  Completions_Log: ['id', 'itemId', 'itemTitle', 'projectId', 'category', 'completedAt', 'source'],
-  Change_Log: ['id', 'batchId', 'projectId', 'entityId', 'timestamp', 'changeWeight', 'summary', 'revertedAt'],
+  Completions_Log: ['id', 'itemId', 'itemTitle', 'projectId', 'category', 'completedAt', 'source', 'completedBy'],
+  Change_Log: ['id', 'batchId', 'projectId', 'entityId', 'timestamp', 'changeWeight', 'summary', 'actor', 'revertedAt'],
   Attention_Log: ['id', 'projectId', 'openedAt', 'dwellSec'],
   Idea_Bins: ['id', 'tag', 'suggestedCategory', 'snippetsJson', 'updatedAt', 'deletedAt'],
   Routed_Blocks: ['hash', 'source', 'targetProjectId', 'targetTitle', 'targetTab', 'routedAt']
@@ -127,6 +140,14 @@ function bootstrapWorkspace() {
     }
   });
 
+  // Seed default Categories tab if empty (only header row)
+  const catSheet = ss.getSheetByName('Categories');
+  if (catSheet && catSheet.getLastRow() <= 1) {
+    const nowIso = new Date().toISOString();
+    const seedRows = DEFAULT_CATEGORIES_SEED.map((c) => [c[0], c[1], c[2], c[3], nowIso, '']);
+    catSheet.getRange(2, 1, seedRows.length, 6).setValues(seedRows);
+  }
+
   const defaultSheet = ss.getSheetByName('Sheet1');
   if (defaultSheet && ss.getSheets().length > 1 && defaultSheet.getLastRow() === 0) {
     ss.deleteSheet(defaultSheet);
@@ -188,7 +209,8 @@ function runScheduledSync() {
 function doGet(e) {
   try {
     const params = (e && e.parameter) || {};
-    if (!verifyToken(params.token)) {
+    const auth = resolveTokenActor(params.token);
+    if (!auth.ok) {
       return jsonResponse({ ok: false, error: 'Unauthorized: invalid SYNC_TOKEN' });
     }
 
@@ -196,10 +218,14 @@ function doGet(e) {
     if (action === 'ping') {
       const ss = SpreadsheetApp.getActiveSpreadsheet();
       const props = PropertiesService.getScriptProperties();
+      const tokensMap = safeJsonParse(props.getProperty('TOKENS_MAP'), {});
       return jsonResponse({
         ok: true,
         sheetName: ss.getName(),
         sheetId: ss.getId(),
+        actorName: auth.actorName,
+        isOwner: auth.isOwner,
+        collaboratorCount: Object.keys(tokensMap).length,
         tasksApiEnabled: isTasksApiEnabled(),
         lastScrapeIso: props.getProperty('LAST_SCRAPE_ISO') || null,
         journalDocUrl: props.getProperty('JOURNAL_DOC_ID')
@@ -213,9 +239,9 @@ function doGet(e) {
     }
 
     if (action === 'pull') {
-      if (params.tz) {
-        PropertiesService.getScriptProperties().setProperty('APP_TIME_ZONE', String(params.tz));
-      }
+      const props = PropertiesService.getScriptProperties();
+      if (params.tz) props.setProperty('APP_TIME_ZONE', String(params.tz));
+      if (params.dri && auth.isOwner) props.setProperty('MY_DRI_NAME', String(params.dri));
       return jsonResponse({ ok: true, data: buildFullPullPayload(params.tz) });
     }
 
@@ -226,23 +252,30 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  const lock = LockService.getScriptLock();
+  let hasLock = false;
   try {
     const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
 
-    if (!verifyToken(body.token)) {
+    const auth = resolveTokenActor(body.token);
+    if (!auth.ok) {
       return jsonResponse({ ok: false, error: 'Unauthorized: invalid SYNC_TOKEN' });
     }
+
+    // Serialize concurrent multi-user writes to prevent Sheet row races
+    lock.waitLock(15000);
+    hasLock = true;
 
     const action = body.action;
     const payload = body.payload || {};
 
     if (action === 'push_state') {
-      if (payload.timeZone) {
-        PropertiesService.getScriptProperties().setProperty('APP_TIME_ZONE', String(payload.timeZone));
-      }
-      const mergeStats = applyPushStateLww(payload);
-      return jsonResponse({ ok: true, mergeStats, syncedAt: new Date().toISOString() });
+      const props = PropertiesService.getScriptProperties();
+      if (payload.timeZone) props.setProperty('APP_TIME_ZONE', String(payload.timeZone));
+      if (payload.myDriName && auth.isOwner) props.setProperty('MY_DRI_NAME', String(payload.myDriName));
+      const mergeStats = applyPushStateLww(payload, auth.actorName);
+      return jsonResponse({ ok: true, mergeStats, actorName: auth.actorName, syncedAt: new Date().toISOString() });
     }
 
     if (action === 'create_project_doc') {
@@ -253,14 +286,33 @@ function doPost(e) {
         payload.dueAt || '',
         payload.summary || '',
         payload.initialLog || '',
-        payload.priority || 0.5
+        payload.priority || 0.5,
+        auth.actorName
       );
       return jsonResponse({ ok: true, project: created });
     }
 
     if (action === 'update_doc_tab') {
-      const diff = updateProjectDocTab(payload.docId, payload.projectId, payload.tabName, payload.text);
+      const diff = updateProjectDocTab(payload.docId, payload.projectId, payload.tabName, payload.text, auth.actorName);
       return jsonResponse({ ok: true, diff });
+    }
+
+    if (action === 'append_doc_log') {
+      const diff = appendProjectDocLog(
+        payload.docId,
+        payload.projectId,
+        payload.entryText,
+        payload.actorName || auth.actorName
+      );
+      return jsonResponse({ ok: true, diff });
+    }
+
+    if (action === 'issue_invite_token') {
+      if (!auth.isOwner) {
+        return jsonResponse({ ok: false, error: 'Only the Hub owner can issue collaborator invite tokens.' });
+      }
+      const issued = issueCollaboratorToken(payload.collaboratorName || 'Collaborator');
+      return jsonResponse({ ok: true, invite: issued });
     }
 
     if (action === 'update_calendar_dri') {
@@ -310,12 +362,62 @@ function doPost(e) {
     return jsonResponse({ ok: false, error: 'Unknown POST action: ' + action });
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err && err.stack ? err.message : err) });
+  } finally {
+    if (hasLock) lock.releaseLock();
   }
 }
 
-function verifyToken(candidate) {
-  const expected = PropertiesService.getScriptProperties().getProperty('SYNC_TOKEN');
-  return Boolean(expected && candidate && String(candidate) === String(expected));
+function resolveTokenActor(candidate) {
+  if (!candidate) return { ok: false };
+  const props = PropertiesService.getScriptProperties();
+  const ownerToken = props.getProperty('SYNC_TOKEN');
+  const tok = String(candidate).trim();
+  if (ownerToken && tok === String(ownerToken)) {
+    return { ok: true, isOwner: true, actorName: props.getProperty('MY_DRI_NAME') || 'Owner' };
+  }
+  const tokensMap = safeJsonParse(props.getProperty('TOKENS_MAP'), {});
+  if (tokensMap[tok]) {
+    const entry = tokensMap[tok];
+    return { ok: true, isOwner: false, actorName: typeof entry === 'string' ? entry : entry.name || 'Collaborator' };
+  }
+  return { ok: false };
+}
+
+function issueCollaboratorToken(collaboratorName) {
+  const name = String(collaboratorName || 'Collaborator').trim();
+  const props = PropertiesService.getScriptProperties();
+  const tokensMap = safeJsonParse(props.getProperty('TOKENS_MAP'), {});
+  // Reuse existing token for same collaborator name if present
+  const existingKey = Object.keys(tokensMap).find(
+    (k) => String(tokensMap[k].name || tokensMap[k]).toLowerCase() === name.toLowerCase()
+  );
+  if (existingKey) {
+    return { name, token: existingKey, reused: true };
+  }
+  const newToken =
+    'col_' +
+    Utilities.getUuid().replace(/-/g, '') +
+    Utilities.getUuid().replace(/-/g, '').slice(0, 8);
+  tokensMap[newToken] = { name, createdAt: new Date().toISOString() };
+  props.setProperty('TOKENS_MAP', JSON.stringify(tokensMap));
+  Logger.log('Issued collaborator token for ' + name + ': ' + newToken);
+  return { name, token: newToken, reused: false };
+}
+
+function revokeCollaboratorToken(collaboratorName) {
+  const props = PropertiesService.getScriptProperties();
+  const tokensMap = safeJsonParse(props.getProperty('TOKENS_MAP'), {});
+  let removed = 0;
+  Object.keys(tokensMap).forEach((k) => {
+    const n = String(tokensMap[k].name || tokensMap[k]);
+    if (n.toLowerCase() === String(collaboratorName || '').toLowerCase()) {
+      delete tokensMap[k];
+      removed++;
+    }
+  });
+  props.setProperty('TOKENS_MAP', JSON.stringify(tokensMap));
+  Logger.log('Revoked ' + removed + ' token(s) for ' + collaboratorName);
+  return removed;
 }
 
 function jsonResponse(obj) {
@@ -333,6 +435,17 @@ function isTasksApiEnabled() {
 function buildFullPullPayload(overrideTz) {
   const props = PropertiesService.getScriptProperties();
   const tz = overrideTz || props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
+
+  const categories = readTabObjects('Categories')
+    .filter((r) => !r.deletedAt)
+    .map((r, idx) => ({
+      id: String(r.id || 'CAT-' + (idx + 1)),
+      name: String(r.name || 'Personal'),
+      color: String(r.color || '#2563eb'),
+      sortOrder: Number(r.sortOrder) || idx + 1,
+      updatedAt: normalizeIsoTimestamp(r.updatedAt)
+    }))
+    .sort((a, b) => a.sortOrder - b.sortOrder);
 
   const projects = readTabObjects('Projects')
     .filter((r) => !r.deletedAt)
@@ -359,11 +472,21 @@ function buildFullPullPayload(overrideTz) {
         docId: row.docId ? String(row.docId) : '',
         docUrl: String(row.docUrl || ''),
         links: links.length ? links : row.docUrl ? [{ type: 'gdoc', label: row.title + ' (Doc)', url: row.docUrl }] : [],
+        ownerId: String(row.ownerId || ''),
+        updatedBy: String(row.updatedBy || ''),
         createdAt: normalizeIsoTimestamp(row.createdAt),
         updatedAt: normalizeIsoTimestamp(row.updatedAt || row.createdAt),
         tabs
       };
     });
+
+  const userProjectPrefs = readTabObjects('User_Project_Prefs').map((r) => ({
+    projectId: String(r.projectId || ''),
+    lexorank: r.lexorank !== '' && r.lexorank !== undefined ? Number(r.lexorank) : undefined,
+    manualBoost: r.manualBoost !== '' && r.manualBoost !== undefined ? Number(r.manualBoost) : undefined,
+    personalPriority: r.personalPriority !== '' && r.personalPriority !== undefined ? Number(r.personalPriority) : undefined,
+    updatedAt: normalizeIsoTimestamp(r.updatedAt)
+  }));
 
   const tasks = readTabObjects('Tasks')
     .filter((r) => !r.deletedAt)
@@ -377,6 +500,8 @@ function buildFullPullPayload(overrideTz) {
       executionMode: String(r.executionMode || 'focused'),
       dueAt: normalizeDateDot(r.dueAt, tz) || null,
       lexorank: Number(r.lexorank) || 1000,
+      assignee: String(r.assignee || ''),
+      updatedBy: String(r.updatedBy || ''),
       externalTaskId: String(r.externalTaskId || ''),
       updatedAt: normalizeIsoTimestamp(r.updatedAt)
     }));
@@ -406,6 +531,8 @@ function buildFullPullPayload(overrideTz) {
       leadWindowDays: Number(r.leadWindowDays) || 2,
       nextDueAt: normalizeDateDot(r.nextDueAt, tz) || Utilities.formatDate(new Date(), tz, 'yyyy.MM.dd'),
       lastCompletedAt: normalizeIsoTimestamp(r.lastCompletedAt),
+      assignee: String(r.assignee || ''),
+      updatedBy: String(r.updatedBy || ''),
       updatedAt: normalizeIsoTimestamp(r.updatedAt || r.lastCompletedAt)
     }));
 
@@ -449,7 +576,8 @@ function buildFullPullPayload(overrideTz) {
     projectId: r.projectId ? String(r.projectId) : null,
     category: String(r.category || 'Task'),
     completedAt: normalizeIsoTimestamp(r.completedAt),
-    source: String(r.source || 'app')
+    source: String(r.source || 'app'),
+    completedBy: String(r.completedBy || '')
   }));
 
   const changeLog = readTabObjects('Change_Log').map((r) => ({
@@ -460,6 +588,7 @@ function buildFullPullPayload(overrideTz) {
     timestamp: normalizeIsoTimestamp(r.timestamp),
     changeWeight: Number(r.changeWeight) || 0.5,
     summary: String(r.summary || ''),
+    actor: String(r.actor || ''),
     revertedAt: r.revertedAt ? normalizeIsoTimestamp(r.revertedAt) : null
   }));
 
@@ -498,7 +627,9 @@ function buildFullPullPayload(overrideTz) {
   const calendarEvents = fetchUpcomingCalendarEvents(tz);
 
   return {
+    categories,
     projects,
+    userProjectPrefs,
     tasks,
     pantryItems,
     periodicTasks,
@@ -521,9 +652,10 @@ function buildFullPullPayload(overrideTz) {
  * Row-Level Last-Write-Wins (LWW) merge for mutable tables + Additive merge for logs!
  * Prevents offline edits on phone & desktop from overwriting each other.
  */
-function applyPushStateLww(payload) {
+function applyPushStateLww(payload, actorName) {
   const props = PropertiesService.getScriptProperties();
   const nowIso = new Date().toISOString();
+  const actor = actorName || payload.myDriName || 'Owner';
   const tombstones = payload.tombstones || {}; // { entityType: { id: deletedAtIso } }
   const stats = {};
 
@@ -532,11 +664,19 @@ function applyPushStateLww(payload) {
     const map = tombstones[type] || {};
     Object.keys(map).forEach((id) => {
       if (!out.some((x) => String(x.id) === String(id))) {
-        out.push({ id, deletedAt: map[id], updatedAt: map[id] });
+        out.push({ id, deletedAt: map[id], updatedAt: map[id], updatedBy: actor });
       }
     });
     return out;
   };
+
+  if (Array.isArray(payload.categories)) {
+    stats.categories = mergeTabLww('Categories', 'id', withTombstones('category', payload.categories));
+  }
+
+  if (Array.isArray(payload.userProjectPrefs)) {
+    stats.prefs = mergeTabLww('User_Project_Prefs', 'projectId', payload.userProjectPrefs);
+  }
 
   if (Array.isArray(payload.projects)) {
     stats.projects = mergeTabLww(
@@ -558,6 +698,8 @@ function applyPushStateLww(payload) {
           docId: p.docId || '',
           docUrl: p.docUrl || '',
           linksJson: JSON.stringify(p.links || []),
+          ownerId: p.ownerId || actor,
+          updatedBy: p.updatedBy || actor,
           createdAt: p.createdAt || nowIso,
           updatedAt: p.updatedAt || nowIso,
           deletedAt: p.deletedAt || ''
@@ -875,10 +1017,11 @@ function syncProjectMilestonesToTasks(projectId) {
 // 5. 4-TAB DOC TEMPLATE CLONER & TAB UPDATER
 // ============================================================================
 
-function createProjectFromTemplate(title, category, primaryTag, dueIso, summary, initialLog, priority) {
+function createProjectFromTemplate(title, category, primaryTag, dueIso, summary, initialLog, priority, actorName) {
   const props = PropertiesService.getScriptProperties();
   const folder = DriveApp.getFolderById(props.getProperty('PROJECTS_FOLDER_ID'));
   const templateId = props.getProperty('TEMPLATE_DOC_ID');
+  const actor = actorName || props.getProperty('MY_DRI_NAME') || 'Owner';
 
   const slug = (primaryTag || title)
     .toLowerCase()
@@ -928,6 +1071,8 @@ function createProjectFromTemplate(title, category, primaryTag, dueIso, summary,
     docId,
     docUrl,
     links: [{ type: 'gdoc', label: title + ' (4-Tab Doc)', url: docUrl }],
+    ownerId: actor,
+    updatedBy: actor,
     createdAt: nowIso,
     updatedAt: nowIso,
     tabs
@@ -938,13 +1083,13 @@ function createProjectFromTemplate(title, category, primaryTag, dueIso, summary,
     project.id, project.title, project.category, project.primaryTag,
     JSON.stringify(project.tags), project.status, project.priority, project.manualBoost,
     project.dueAt || '', project.lexorank, project.docId, project.docUrl,
-    JSON.stringify(project.links), project.createdAt, project.updatedAt, ''
+    JSON.stringify(project.links), project.ownerId, project.updatedBy, project.createdAt, project.updatedAt, ''
   ]);
 
   return project;
 }
 
-function updateProjectDocTab(docId, projectId, tabName, newText) {
+function updateProjectDocTab(docId, projectId, tabName, newText, actorName) {
   if (!docId || !fileExists(docId)) return { deltaAbs: 0, docLen: 0, weight: 0 };
   const props = PropertiesService.getScriptProperties();
   const doc = DocumentApp.openById(docId);
@@ -970,9 +1115,50 @@ function updateProjectDocTab(docId, projectId, tabName, newText) {
       nowIso,
       Math.max(0.25, diff.weight),
       'Edited [' + tabName + '] (Δ' + diff.deltaAbs + ' chars)',
+      actorName || 'Owner',
       ''
     ]);
   }
+  return diff;
+}
+
+/**
+ * Concurrency-safe append-only Log entry for shared Google Docs (never clobbers collaborator edits).
+ */
+function appendProjectDocLog(docId, projectId, entryText, actorName) {
+  if (!docId || !fileExists(docId) || !entryText) return { deltaAbs: 0, weight: 0 };
+  const props = PropertiesService.getScriptProperties();
+  const tz = props.getProperty('APP_TIME_ZONE') || DEFAULTS.TIME_ZONE;
+  const dateDot = Utilities.formatDate(new Date(), tz, 'yyyy.MM.dd');
+  const actor = actorName || 'Collaborator';
+  const block = '\n--- ' + dateDot + ' · ' + actor + ' ---\n' + String(entryText).trim();
+
+  const doc = DocumentApp.openById(docId);
+  const tab = findTabByTitle(doc, 'Log');
+  if (tab) {
+    tab.asDocumentTab().getBody().appendParagraph(block);
+  }
+  doc.saveAndClose();
+
+  const snapFolder = DriveApp.getFolderById(props.getProperty('SNAPSHOTS_FOLDER_ID'));
+  const fullText = extractAllTabsText(DocumentApp.openById(docId));
+  const prevText = readSnapshot(snapFolder, docId);
+  const diff = computeTextDiff(prevText, fullText);
+  writeSnapshot(snapFolder, docId, fullText);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const nowIso = new Date().toISOString();
+  ss.getSheetByName('Change_Log').appendRow([
+    'ch_' + Date.now(),
+    'batch_' + nowIso.slice(0, 13) + ':00Z',
+    projectId || '',
+    docId,
+    nowIso,
+    Math.max(0.8, diff.weight),
+    actor + ' appended to [Log] (Δ' + diff.deltaAbs + ' chars)',
+    actor,
+    ''
+  ]);
   return diff;
 }
 
@@ -1256,8 +1442,8 @@ function fetchUpcomingCalendarEvents(overrideTz) {
     .map((ev) => {
       const desc = ev.getDescription() || '';
       const title = ev.getTitle() || '';
-      const dropMatch = desc.match(/Dropoff\s*:\s*([A-Za-z]+)/i);
-      const pickMatch = desc.match(/Pickup\s*:\s*([A-Za-z]+)/i);
+      const dropMatch = desc.match(/Dropoff\s*:\s*([^\r\n]+)/i);
+      const pickMatch = desc.match(/Pickup\s*:\s*([^\r\n]+)/i);
       const isKids =
         Boolean(dropMatch || pickMatch) ||
         /\b(camp|soccer|school|pickup|dropoff|swim|piano|practice|kids)\b/i.test(title + ' ' + desc);
@@ -1268,8 +1454,8 @@ function fetchUpcomingCalendarEvents(overrideTz) {
         category: isKids ? 'kids' : 'work',
         startTime: Utilities.formatDate(ev.getStartTime(), tz, 'HH:mm'),
         endTime: Utilities.formatDate(ev.getEndTime(), tz, 'HH:mm'),
-        dropoffDri: isKids ? (dropMatch ? dropMatch[1] : 'Unassigned') : 'Me',
-        pickupDri: isKids ? (pickMatch ? pickMatch[1] : 'Unassigned') : 'N/A',
+        dropoffDri: isKids ? (dropMatch ? dropMatch[1].trim() : 'Unassigned') : 'Me',
+        pickupDri: isKids ? (pickMatch ? pickMatch[1].trim() : 'Unassigned') : 'N/A',
         remindBeforeStartMin: 15,
         remindBeforeEndMin: isKids ? DEFAULTS.DEFAULT_PICKUP_LEAD_MIN : 0,
         location: ev.getLocation() || ''
@@ -1285,8 +1471,8 @@ function updateCalendarEventDri(eventId, dropoffDri, pickupDri) {
   if (!ev) return false;
 
   const desc = (ev.getDescription() || '')
-    .replace(/Dropoff\s*:\s*[A-Za-z]+\s*\n?/gi, '')
-    .replace(/Pickup\s*:\s*[A-Za-z]+\s*\n?/gi, '')
+    .replace(/Dropoff\s*:\s*[^\r\n]+\s*\n?/gi, '')
+    .replace(/Pickup\s*:\s*[^\r\n]+\s*\n?/gi, '')
     .trim();
 
   const driLines = ['Dropoff: ' + (dropoffDri || 'Unassigned'), 'Pickup: ' + (pickupDri || 'Unassigned')].join('\n');
@@ -1304,11 +1490,13 @@ function syncKidsCalendarEndReminders() {
   const end = new Date(start.getTime() + 72 * 3600000);
   const events = cal.getEvents(start, end);
 
+  const myDriName = String(props.getProperty('MY_DRI_NAME') || 'Me').trim().toLowerCase();
+
   events.forEach((ev) => {
     const desc = ev.getDescription() || '';
     if (desc.indexOf('role:end_reminder') !== -1) return;
 
-    const pickupMatch = desc.match(/Pickup\s*:\s*([A-Za-z]+)/i);
+    const pickupMatch = desc.match(/Pickup\s*:\s*([^\r\n]+)/i);
     const marker = 'parentEventId:' + ev.getId();
     const leadMin = DEFAULTS.DEFAULT_PICKUP_LEAD_MIN;
     const reminderTime = new Date(ev.getEndTime().getTime() - leadMin * 60000);
@@ -1319,7 +1507,10 @@ function syncKidsCalendarEndReminders() {
       { search: marker }
     );
 
-    if (pickupMatch && pickupMatch[1].toLowerCase() === 'me') {
+    const pickupVal = pickupMatch ? pickupMatch[1].trim().toLowerCase() : '';
+    const isMyPickup = pickupVal && (pickupVal === myDriName || pickupVal === 'me');
+
+    if (isMyPickup) {
       if (existing.length === 0) {
         const companion = cal.createEvent(
           '🔔 Pickup in ' + leadMin + 'm: ' + ev.getTitle(),

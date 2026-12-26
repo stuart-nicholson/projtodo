@@ -1,6 +1,7 @@
 // 4-Tab Project Doc Workbench Modal (Summary | Milestones | Log | Research + Metrics)
 
-import { CATEGORY_COLORS, computeProjectMetrics, computeTextDiffMagnitude } from '../scoring.js';
+import { getAllHubs, getHubBadgeLabel, isSharedItem, PERSONAL_HUB_ID } from '../hubs.js';
+import { computeProjectMetrics, computeTextDiffMagnitude, getCategoryColor, getCategoryMap } from '../scoring.js';
 import { DEFAULT_TIME_ZONE, esc, formatDuration, formatShortDate, formatYmdDot } from '../ui.js';
 
 let activeTab = 'Summary';
@@ -23,12 +24,25 @@ export function renderProjectWorkbench(container, projectId, ctx) {
 
   const isDocTab = ['Summary', 'Milestones', 'Log', 'Research'].includes(activeTab);
   const tabContent = isDocTab ? project.tabs?.[activeTab] || '' : '';
+  const catNames = Object.keys(getCategoryMap(state));
+  const catColor = getCategoryColor(project.category, state);
+  const shared = isSharedItem(project);
+  const hubLabel = getHubBadgeLabel(state, project.hubId);
+  const allHubs = getAllHubs(state);
 
   container.innerHTML = `
     <div class="modal-header">
       <div style="min-width:0">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="badge" style="background:${CATEGORY_COLORS[project.category] || '#2563eb'};color:#fff;border:none">${esc(project.category)}</span>
+          <select id="wb-category" class="select" style="padding:3px 8px;font-size:12px;font-weight:700;background:${catColor};color:#fff;border:none;border-radius:999px" aria-label="Project Category" title="Change project category">
+            ${catNames
+              .map(
+                (c) =>
+                  `<option value="${esc(c)}" style="background:#17202d;color:#edf2f7" ${c === project.category ? 'selected' : ''}>${esc(c)}</option>`
+              )
+              .join('')}
+          </select>
+          <span class="badge ${shared ? 'badge-purple' : ''}">${shared ? `👥 ${esc(hubLabel)}` : '🔒 Personal'}</span>
           <h2 id="dlg-project-title" style="margin:0">${esc(project.title)}</h2>
           <span class="muted small"><code>#${esc(project.primaryTag)}</code> · ${esc(project.id)}</span>
         </div>
@@ -37,6 +51,7 @@ export function renderProjectWorkbench(container, projectId, ctx) {
           <span class="badge">wAge ${metrics.weightedAgeDays}d</span>
           <span class="badge">${metrics.percentComplete}% done</span>
           <span class="badge">${metrics.docChars} chars</span>
+          ${project.updatedBy ? `<span class="badge">Edited by ${esc(project.updatedBy)}</span>` : ''}
           <a href="${esc(project.docUrl || '#')}" target="_blank" rel="noopener" class="btn btn-xs btn-secondary">Open in Google Docs ↗</a>
         </div>
       </div>
@@ -56,6 +71,18 @@ export function renderProjectWorkbench(container, projectId, ctx) {
       ${
         isDocTab
           ? `
+            ${
+              shared && activeTab === 'Log'
+                ? `<form id="wb-append-log-form" style="display:flex;gap:6px;margin-bottom:10px">
+                    <input type="text" id="wb-append-log-input" class="input" style="flex:1" placeholder="Concurrency-safe append to shared Log (won't clobber collaborator edits)..." />
+                    <button type="submit" class="btn btn-sm btn-primary">+ Append Log</button>
+                  </form>`
+                : shared
+                ? `<div class="row-item ramp-calm small" style="margin-bottom:8px">
+                    <span>👥 <strong>Shared Doc:</strong> For simultaneous multi-person editing, use <strong>Open in Google Docs ↗</strong> (Google Docs handles real-time multiplayer merging).</span>
+                  </div>`
+                : ''
+            }
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
               <span class="muted small">Editing native Google Doc tab <strong>${activeTab}</strong> — saving computes Snapshot Diff &amp; cross-routes any <code>&gt;&gt; #tag: note</code> lines.</span>
               <span id="wb-live-diff" class="badge">No unsaved changes</span>
@@ -85,6 +112,9 @@ export function renderProjectWorkbench(container, projectId, ctx) {
                               <span>${esc(t.title)}</span>
                             </div>
                             <div class="toolbar-group">
+                              <button type="button" class="btn btn-xs btn-ghost" data-wb-task-dri="${t.id}" title="Click to assign collaborator / DRI">
+                                👤 ${esc(t.assignee || 'Unassigned')}
+                              </button>
                               <span class="badge">${t.activeMin || 15}m</span>
                               ${
                                 t.executionMode === 'async_trigger'
@@ -124,6 +154,17 @@ export function renderProjectWorkbench(container, projectId, ctx) {
                   <div class="row-item"><span>Attention (Opens &amp; Dwell)</span><strong>${Math.round(metrics.attention * 100)}%</strong></div>
                   <div class="row-item"><span>Size-Weighted Recency</span><strong>${Math.round(metrics.recency * 100)}% (wAge ${metrics.weightedAgeDays}d)</strong></div>
                   <div class="row-item"><span>Touches (30d / 1y)</span><strong>${metrics.touches30d} / ${metrics.touches365d}</strong></div>
+                  <div class="row-item">
+                    <span>Workspace Hub</span>
+                    <select id="wb-hub-select" class="select" style="padding:3px 8px;font-size:12px">
+                      ${allHubs
+                        .map(
+                          (h) =>
+                            `<option value="${esc(h.id)}" ${(project.hubId || PERSONAL_HUB_ID) === h.id ? 'selected' : ''}>${h.id === PERSONAL_HUB_ID ? '🔒 ' : '👥 '}${esc(h.label)}</option>`
+                        )
+                        .join('')}
+                    </select>
+                  </div>
                 </div>
               </div>
 
@@ -170,7 +211,7 @@ export function renderProjectWorkbench(container, projectId, ctx) {
                         .map(
                           (h) => `
                             <div class="row-item">
-                              <span>${esc(h.summary)}</span>
+                              <span>${esc(h.summary)}${h.actor ? ` <span class="muted">(${esc(h.actor)})</span>` : ''}</span>
                               <span class="badge">w=${h.changeWeight} · ${formatYmdDot(h.timestamp, tz, refNowMs)}</span>
                             </div>
                           `
@@ -187,6 +228,11 @@ export function renderProjectWorkbench(container, projectId, ctx) {
   container.querySelectorAll('[data-close-dialog]').forEach((btn) =>
     btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDialog)?.close())
   );
+
+  container.querySelector('#wb-category')?.addEventListener('change', (e) => {
+    ctx.changeProjectCategory(projectId, e.target.value);
+    renderProjectWorkbench(container, projectId, ctx);
+  });
 
   container.querySelectorAll('[data-wb-tab]').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -212,6 +258,27 @@ export function renderProjectWorkbench(container, projectId, ctx) {
       renderProjectWorkbench(container, projectId, ctx);
     });
   }
+
+  container.querySelector('#wb-append-log-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = container.querySelector('#wb-append-log-input');
+    const txt = inp?.value.trim();
+    if (!txt) return;
+    ctx.appendSharedProjectLog(projectId, txt);
+    renderProjectWorkbench(container, projectId, ctx);
+  });
+
+  container.querySelectorAll('[data-wb-task-dri]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      ctx.cycleTaskAssignee(btn.dataset.wbTaskDri);
+      renderProjectWorkbench(container, projectId, ctx);
+    })
+  );
+
+  container.querySelector('#wb-hub-select')?.addEventListener('change', (e) => {
+    ctx.moveProjectToHub(projectId, e.target.value);
+    renderProjectWorkbench(container, projectId, ctx);
+  });
 
   container.querySelectorAll('[data-wb-task]').forEach((cb) =>
     cb.addEventListener('change', () => {

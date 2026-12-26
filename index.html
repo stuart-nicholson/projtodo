@@ -17,7 +17,7 @@
         <button id="brand-btn" class="brand" title="Go to Today Overview">
           <img src="./assets/icon.svg" alt="" class="brand-icon" width="26" height="26" />
           <span class="brand-name">ProjTodo</span>
-          <span class="version-tag" id="app-version-pill" title="Current app build version">v0.5.2</span>
+          <span class="version-tag" id="app-version-pill" title="Current app build version">v0.6.0</span>
           <span class="brand-pill" id="sim-date-pill" title="Click to toggle Demo Date (2026-06-12) vs Live Date">2026.06.12</span>
         </button>
 
@@ -156,6 +156,12 @@
         </label>
         <div class="field-row">
           <label class="field">
+            <span>Workspace Hub (Private vs Shared)</span>
+            <select id="np-hub">
+              <option value="personal">🔒 Personal (Private)</option>
+            </select>
+          </label>
+          <label class="field">
             <span>Category / Domain</span>
             <select id="np-category">
               <option value="Hardware">Hardware</option>
@@ -167,16 +173,18 @@
               <option value="Personal">Personal</option>
             </select>
           </label>
+        </div>
+        <div class="field-row">
           <label class="field">
             <span>Primary Tag (auto-routing)</span>
             <input id="np-tag" type="text" placeholder="e.g. greenhouse" />
           </label>
-        </div>
-        <div class="field-row">
           <label class="field">
             <span>Target Due Date (optional)</span>
             <input id="np-due" type="date" />
           </label>
+        </div>
+        <div class="field-row">
           <label class="field">
             <span>Initial Priority</span>
             <select id="np-priority">
@@ -186,11 +194,11 @@
               <option value="0.25">Someday / Idea</option>
             </select>
           </label>
+          <label class="field">
+            <span>One-Line Summary</span>
+            <input id="np-summary" type="text" placeholder="Goal or spark behind this project..." />
+          </label>
         </div>
-        <label class="field">
-          <span>One-Line Summary</span>
-          <textarea id="np-summary" rows="2" placeholder="What is the goal or spark behind this project?"></textarea>
-        </label>
       </div>
       <div class="modal-footer">
         <span class="muted small">Creates Drive property <code>projTodoId</code> + Sheets row</span>
@@ -237,6 +245,24 @@
           <button type="button" id="btn-copy-pair-link" class="btn btn-secondary btn-sm">Copy Pairing Link</button>
           <button type="button" class="btn btn-primary btn-sm" data-close-dialog="dlg-qr">Done</button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Categories Manager Dialog -->
+  <dialog id="dlg-categories" class="modal" aria-labelledby="dlg-cat-title">
+    <div class="modal-surface">
+      <div class="modal-header">
+        <div>
+          <h2 id="dlg-cat-title">🎨 Manage Categories &amp; Colors</h2>
+          <p class="muted small">Add, rename, recolor, or remove project categories. Syncs directly with the <code>Categories</code> tab in <code>ProjTodo_Master</code>.</p>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close-dialog="dlg-categories" aria-label="Close">✕</button>
+      </div>
+      <div id="categories-modal-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <span class="muted small">Renaming a category automatically updates all projects using it.</span>
+        <button type="button" class="btn btn-primary btn-sm" data-close-dialog="dlg-categories">Done</button>
       </div>
     </div>
   </dialog>

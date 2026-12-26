@@ -1,5 +1,7 @@
 // Rich Realistic Demo Dataset anchored to Friday, 2026-06-12
 
+import { DEFAULT_CATEGORIES } from './scoring.js';
+
 export const DEMO_REF_ISO = '2026-06-12T09:15:00-07:00';
 
 export function createSeedState() {
@@ -23,6 +25,8 @@ export function createSeedState() {
       lastSyncedAt: null,
       remoteMeta: null
     },
+
+    categories: DEFAULT_CATEGORIES.map((c) => ({ ...c, updatedAt: daysAgo(30) })),
 
     projects: [
       {

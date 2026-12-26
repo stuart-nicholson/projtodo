@@ -1,19 +1,22 @@
 // Projects List with 4-Level Semantic Zoom, Bubble-Up Presets, Drag-and-Drop & Alt+Shift Keyboard Reorder
 
-import { CATEGORY_COLORS, WEIGHT_PRESETS, computeProjectMetrics } from '../scoring.js';
+import { getAllHubs, getEffectiveProjectPrefs, getHubBadgeLabel, isSharedItem, PERSONAL_HUB_ID } from '../hubs.js';
+import { computeProjectMetrics, getCategoryColor, WEIGHT_PRESETS } from '../scoring.js';
 import { DEFAULT_TIME_ZONE, esc, formatDuration, formatShortDate } from '../ui.js';
 
 let draggedProjectId = null;
+let scopeFilter = 'all';
 
 export function getOrderedProjects(state, refNowMs) {
   const preset = state.settings.scorePreset || 'balanced';
   const enriched = state.projects.map((project) => ({
     project,
-    metrics: computeProjectMetrics(project, state, refNowMs, preset)
+    metrics: computeProjectMetrics(project, state, refNowMs, preset),
+    prefs: getEffectiveProjectPrefs(project, state)
   }));
 
   if (preset === 'manual') {
-    enriched.sort((a, b) => (a.project.lexorank ?? 0) - (b.project.lexorank ?? 0));
+    enriched.sort((a, b) => (a.prefs.lexorank ?? 0) - (b.prefs.lexorank ?? 0));
   } else {
     enriched.sort((a, b) => b.metrics.score - a.metrics.score);
   }
@@ -25,7 +28,14 @@ export function renderProjectsView(container, ctx) {
   const tz = state.settings?.timeZone || DEFAULT_TIME_ZONE;
   const zoom = state.settings.zoomLevel ?? 1;
   const preset = state.settings.scorePreset || 'balanced';
-  const ordered = getOrderedProjects(state, refNowMs);
+  const allHubs = getAllHubs(state);
+  const ordered = getOrderedProjects(state, refNowMs).filter(({ project }) => {
+    const pHub = project.hubId || PERSONAL_HUB_ID;
+    if (scopeFilter === 'personal') return pHub === PERSONAL_HUB_ID;
+    if (scopeFilter === 'shared') return pHub !== PERSONAL_HUB_ID;
+    if (scopeFilter !== 'all') return pHub === scopeFilter;
+    return true;
+  });
 
   const zoomLabels = ['0 · Horizon', '1 · Outline', '2 · Deep Steps', '3 · Focus'];
 
@@ -44,6 +54,15 @@ export function renderProjectsView(container, ctx) {
       </div>
 
       <div class="toolbar-group">
+        <select id="proj-filter-scope" class="select" aria-label="Filter projects by scope">
+          <option value="all" ${scopeFilter === 'all' ? 'selected' : ''}>Scope: All</option>
+          <option value="personal" ${scopeFilter === 'personal' ? 'selected' : ''}>🔒 Personal</option>
+          <option value="shared" ${scopeFilter === 'shared' ? 'selected' : ''}>👥 Shared</option>
+          ${allHubs
+            .filter((h) => h.id !== PERSONAL_HUB_ID)
+            .map((h) => `<option value="${esc(h.id)}" ${scopeFilter === h.id ? 'selected' : ''}>👥 ${esc(h.label)}</option>`)
+            .join('')}
+        </select>
         <span class="small muted">Semantic Zoom (<kbd>[</kbd>/<kbd>]</kbd>):</span>
         <div class="chip-group">
           ${zoomLabels
@@ -100,7 +119,8 @@ export function renderProjectsView(container, ctx) {
               <div class="project-card-head">
                 <div class="row-main" style="flex:1">
                   <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
-                  <span class="badge" style="background:${CATEGORY_COLORS[project.category] || '#2563eb'};color:#fff;border:none">${esc(project.category)}</span>
+                  <span class="badge" style="background:${getCategoryColor(project.category, state)};color:#fff;border:none">${esc(project.category)}</span>
+                  ${isSharedItem(project) ? `<span class="badge badge-purple" title="Shared Hub project — your drag order is saved privately in your Personal Hub">👥 ${esc(getHubBadgeLabel(state, project.hubId))}</span>` : ''}
                   <strong style="font-size:${zoom === 3 ? '18px' : '15px'};cursor:pointer" data-open-project="${project.id}">${esc(project.title)}</strong>
                   <span class="muted small">#${esc(project.primaryTag)}</span>
                 </div>
@@ -177,6 +197,11 @@ export function renderProjectsView(container, ctx) {
   `;
 
   // Wire controls
+  container.querySelector('#proj-filter-scope')?.addEventListener('change', (e) => {
+    scopeFilter = e.target.value;
+    renderProjectsView(container, ctx);
+  });
+
   container.querySelectorAll('[data-preset]').forEach((btn) =>
     btn.addEventListener('click', () => ctx.setScorePreset(btn.dataset.preset))
   );

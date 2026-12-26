@@ -1,7 +1,7 @@
 // Shared safe DOM, version metadata, timezone & yyyy.mm.dd date helpers
 
-export const APP_VERSION = 'v0.5.2';
-export const SW_CACHE_VERSION = 'projtodo-v7';
+export const APP_VERSION = 'v0.6.0';
+export const SW_CACHE_VERSION = 'projtodo-v9';
 export const DEFAULT_TIME_ZONE = 'America/Los_Angeles'; // PST / PDT
 
 export const TIME_ZONE_OPTIONS = [

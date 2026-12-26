@@ -2,24 +2,43 @@
 
 import { clearState, loadState, saveState } from './db.js';
 import {
+  appendRemoteDocLog,
   buildPairingUrl,
+  buildSharedHubJoinUrl,
   createRemoteProjectDoc,
   isSyncConfigured,
+  issueRemoteInviteToken,
+  parseJoinHubHash,
   parsePairingHash,
   pingGoogleWorkspace,
   pullFromGoogleWorkspace,
-  pushStateToGoogleWorkspace,
+  pushHubStateToGoogleWorkspace,
   runRemoteScraperAndPull,
   syncRemoteGoogleTasks,
   syncRemoteProjectToTasks,
   updateRemoteCalendarDri,
   updateRemoteDocTab
 } from './googleSync.js';
+import {
+  ensureHubsInitialized,
+  getAllHubs,
+  getConfiguredHubs,
+  getDriCycleList,
+  getEffectiveProjectPrefs,
+  getHubById,
+  getPersonalHub,
+  getSharedHubs,
+  getUserDisplayName,
+  isDriMine,
+  isHubConfigured,
+  isSharedItem,
+  PERSONAL_HUB_ID
+} from './hubs.js';
 import { rankBetween } from './lexorank.js';
 import { renderQrSvg } from './qrcode.js';
 import { parseQuickCapture, routeCrossDocLines, runJournalRouter } from './router.js';
 import { computeNextPeriodicDue } from './schedule.js';
-import { computeTextDiffMagnitude, WEIGHT_PRESETS } from './scoring.js';
+import { computeTextDiffMagnitude, DEFAULT_CATEGORIES, getCategoryMap, WEIGHT_PRESETS } from './scoring.js';
 import { createSeedState, DEMO_REF_ISO } from './seed.js';
 import { APP_VERSION, DEFAULT_TIME_ZONE, esc, formatYmdDot, formatZonedHeaderDate, formatZonedTime } from './ui.js';
 import {
@@ -41,6 +60,7 @@ let selectedProjectId = null;
 let openWorkbenchProjectId = null;
 let workbenchOpenedAtMs = null;
 let pushDebounceTimer = null;
+let activeQrContext = null; // { mode: 'pair' | 'join', label?, webAppUrl, syncToken }
 
 const syncStatus = {
   busy: false,
@@ -74,10 +94,18 @@ function repairCorruptedDates(st) {
   });
 }
 
-function recordTombstone(type, id) {
-  state.tombstones = state.tombstones || {};
-  state.tombstones[type] = state.tombstones[type] || {};
-  state.tombstones[type][id] = new Date().toISOString();
+function recordTombstone(type, id, hubId = PERSONAL_HUB_ID) {
+  const hid = hubId || PERSONAL_HUB_ID;
+  const nowIso = new Date().toISOString();
+  state.tombstonesByHub = state.tombstonesByHub || {};
+  state.tombstonesByHub[hid] = state.tombstonesByHub[hid] || {};
+  state.tombstonesByHub[hid][type] = state.tombstonesByHub[hid][type] || {};
+  state.tombstonesByHub[hid][type][id] = nowIso;
+  if (hid === PERSONAL_HUB_ID) {
+    state.tombstones = state.tombstones || {};
+    state.tombstones[type] = state.tombstones[type] || {};
+    state.tombstones[type][id] = nowIso;
+  }
 }
 
 function getRefNowMs() {
@@ -141,12 +169,16 @@ function renderChrome() {
   // Sync status pill
   const syncDot = document.getElementById('sync-status-dot');
   const syncLbl = document.getElementById('sync-status-label');
-  const configured = isSyncConfigured(state.settings);
+  const configuredHubs = getConfiguredHubs(state);
   if (syncStatus.busy) {
     syncDot.textContent = '⟳';
     syncDot.style.color = 'var(--accent)';
     syncLbl.textContent = 'Syncing...';
-  } else if (configured) {
+  } else if (configuredHubs.length > 1) {
+    syncDot.textContent = '●';
+    syncDot.style.color = 'var(--success)';
+    syncLbl.textContent = `${configuredHubs.length} Hubs`;
+  } else if (configuredHubs.length === 1) {
     syncDot.textContent = '●';
     syncDot.style.color = 'var(--success)';
     syncLbl.textContent = 'Google Sync';
@@ -210,27 +242,76 @@ function renderTimersBar() {
   );
 }
 
-function applyPulledData(data) {
-  if (!data) return;
-  if (Array.isArray(data.projects)) state.projects = data.projects;
-  if (Array.isArray(data.tasks)) state.tasks = data.tasks;
-  if (Array.isArray(data.pantryItems)) state.pantryItems = data.pantryItems;
-  if (Array.isArray(data.periodicTasks)) state.periodicTasks = data.periodicTasks;
-  if (Array.isArray(data.nags)) state.nags = data.nags;
-  if (Array.isArray(data.flaggedEmails)) state.flaggedEmails = data.flaggedEmails;
-  if (Array.isArray(data.friends)) state.friends = data.friends;
-  if (Array.isArray(data.completionsLog)) state.completionsLog = data.completionsLog;
-  if (Array.isArray(data.changeLog)) state.changeLog = data.changeLog;
-  if (Array.isArray(data.attentionLog)) state.attentionLog = data.attentionLog;
-  if (Array.isArray(data.ideaBins)) state.ideaBins = data.ideaBins;
-  if (Array.isArray(data.routedBlocks)) state.routedBlocks = data.routedBlocks;
-  if (typeof data.journalText === 'string') state.journalText = data.journalText;
-  if (Array.isArray(data.calendarEvents)) state.calendarEvents = data.calendarEvents;
+function replaceHubSlice(existingList, hubId, incomingList) {
+  const kept = (existingList || []).filter((item) => (item.hubId || PERSONAL_HUB_ID) !== hubId);
+  const tagged = (incomingList || []).map((item) => ({ ...item, hubId }));
+  return [...kept, ...tagged];
+}
 
-  // Switch to live clock automatically when pulling real Google Workspace data
+function applyHubPulledData(hub, data) {
+  if (!data || !hub) return;
+  const hubId = hub.id || PERSONAL_HUB_ID;
+  const isPersonal = hubId === PERSONAL_HUB_ID;
+
+  if (Array.isArray(data.categories) && data.categories.length > 0) {
+    // Merge categories across hubs without duplicate names
+    const merged = replaceHubSlice(state.categories, hubId, data.categories);
+    const seenNames = new Set();
+    state.categories = merged.filter((c) => {
+      const k = String(c.name || '').toLowerCase();
+      if (!k || seenNames.has(k)) return false;
+      seenNames.add(k);
+      return true;
+    });
+  }
+
+  if (Array.isArray(data.projects)) state.projects = replaceHubSlice(state.projects, hubId, data.projects);
+  if (Array.isArray(data.tasks)) state.tasks = replaceHubSlice(state.tasks, hubId, data.tasks);
+  if (Array.isArray(data.pantryItems)) state.pantryItems = replaceHubSlice(state.pantryItems, hubId, data.pantryItems);
+  if (Array.isArray(data.periodicTasks)) state.periodicTasks = replaceHubSlice(state.periodicTasks, hubId, data.periodicTasks);
+  if (Array.isArray(data.completionsLog)) state.completionsLog = replaceHubSlice(state.completionsLog, hubId, data.completionsLog);
+  if (Array.isArray(data.changeLog)) state.changeLog = replaceHubSlice(state.changeLog, hubId, data.changeLog);
+
+  if (Array.isArray(data.calendarEvents)) {
+    const mergedCal = replaceHubSlice(state.calendarEvents, hubId, data.calendarEvents);
+    const seenEv = new Set();
+    state.calendarEvents = mergedCal.filter((ev) => {
+      if (seenEv.has(ev.id)) return false;
+      seenEv.add(ev.id);
+      return true;
+    });
+  }
+
+  // Strictly personal collections hydrate ONLY from Personal Hub
+  if (isPersonal) {
+    if (Array.isArray(data.nags)) state.nags = data.nags;
+    if (Array.isArray(data.flaggedEmails)) state.flaggedEmails = data.flaggedEmails;
+    if (Array.isArray(data.friends)) state.friends = data.friends;
+    if (Array.isArray(data.attentionLog)) state.attentionLog = data.attentionLog;
+    if (Array.isArray(data.ideaBins)) state.ideaBins = data.ideaBins;
+    if (Array.isArray(data.routedBlocks)) state.routedBlocks = data.routedBlocks;
+    if (typeof data.journalText === 'string') state.journalText = data.journalText;
+    if (Array.isArray(data.userProjectPrefs)) {
+      state.userProjectPrefs = state.userProjectPrefs || {};
+      data.userProjectPrefs.forEach((p) => {
+        if (p.projectId) state.userProjectPrefs[p.projectId] = p;
+      });
+    }
+  }
+
+  hub.lastSyncedAt = data.syncedAt || new Date().toISOString();
   state.settings.useDemoDate = false;
-  state.settings.lastSyncedAt = data.syncedAt || new Date().toISOString();
+  state.settings.lastSyncedAt = hub.lastSyncedAt;
+
+  if (!Array.isArray(state.categories) || state.categories.length === 0) {
+    const nowIso = new Date().toISOString();
+    state.categories = DEFAULT_CATEGORIES.map((c) => ({ ...c, hubId: PERSONAL_HUB_ID, updatedAt: nowIso }));
+  }
   repairCorruptedDates(state);
+}
+
+function applyPulledData(data) {
+  applyHubPulledData(getPersonalHub(state), data);
 }
 
 const ctx = {
@@ -263,21 +344,50 @@ const ctx = {
     if (currentView === 'projects') renderCurrentView();
   },
 
-  // --- Path A Live Google Sync Actions ---
+  // --- Path A Federated Multi-Hub Google Sync Actions ---
 
-  async testGoogleConnection() {
-    if (!isSyncConfigured(state.settings)) return;
+  async testHubConnection(hubId = PERSONAL_HUB_ID) {
+    const hub = getHubById(state, hubId);
+    if (!isHubConfigured(hub)) return;
     syncStatus.busy = true;
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
     try {
-      const info = await pingGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken);
-      state.settings.remoteMeta = info;
-      logSync(true, `Connected to "${info.sheetName}" (${info.sheetId.slice(0, 10)}...)`);
-      toast(`✓ Connected to Google Sheet "${info.sheetName}"`);
+      const info = await pingGoogleWorkspace(hub.webAppUrl, hub.syncToken);
+      hub.remoteMeta = info;
+      if (hub.id === PERSONAL_HUB_ID) state.settings.remoteMeta = info;
+      logSync(true, `[${hub.label}] Connected to "${info.sheetName}" as ${info.actorName || 'Owner'}`);
+      toast(`✓ [${hub.label}] Connected to "${info.sheetName}"`);
     } catch (err) {
-      logSync(false, `Ping failed: ${err.message}`);
-      toast(`Sync error: ${err.message}`);
+      logSync(false, `[${hub.label}] Ping failed: ${err.message}`);
+      toast(`[${hub.label}] Sync error: ${err.message}`);
+    } finally {
+      syncStatus.busy = false;
+      await persistAndRender(null, { skipAutoPush: true });
+    }
+  },
+
+  async testGoogleConnection() {
+    return ctx.testHubConnection(PERSONAL_HUB_ID);
+  },
+
+  async pullSingleHub(hubId) {
+    const hub = getHubById(state, hubId);
+    if (!isHubConfigured(hub)) return;
+    syncStatus.busy = true;
+    renderChrome();
+    if (currentView === 'sync') renderCurrentView();
+    try {
+      const data = await pullFromGoogleWorkspace(hub.webAppUrl, hub.syncToken, {
+        timeZone: getAppTz(),
+        myDriName: getUserDisplayName(state)
+      });
+      applyHubPulledData(hub, data);
+      logSync(true, `[${hub.label}] Pulled ${data.projects?.length || 0} proj, ${data.tasks?.length || 0} tasks`);
+      toast(`↓ Pulled [${hub.label}]`);
+    } catch (err) {
+      logSync(false, `[${hub.label}] Pull failed: ${err.message}`);
+      toast(`[${hub.label}] Pull error: ${err.message}`);
     } finally {
       syncStatus.busy = false;
       await persistAndRender(null, { skipAutoPush: true });
@@ -285,26 +395,37 @@ const ctx = {
   },
 
   async pullGoogleData() {
-    if (!isSyncConfigured(state.settings)) {
+    const hubs = getConfiguredHubs(state);
+    if (hubs.length === 0) {
       ctx.navigate('sync');
       return;
     }
     syncStatus.busy = true;
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
+    let okCount = 0;
     try {
-      const data = await pullFromGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, {
-        timeZone: getAppTz()
-      });
-      applyPulledData(data);
-      logSync(
-        true,
-        `Pulled ${data.projects?.length || 0} projects, ${data.tasks?.length || 0} tasks, ${data.calendarEvents?.length || 0} calendar events`
+      for (const hub of hubs) {
+        try {
+          const data = await pullFromGoogleWorkspace(hub.webAppUrl, hub.syncToken, {
+            timeZone: getAppTz(),
+            myDriName: getUserDisplayName(state)
+          });
+          applyHubPulledData(hub, data);
+          okCount++;
+          logSync(
+            true,
+            `[${hub.label}] Pulled ${data.projects?.length || 0} proj, ${data.tasks?.length || 0} tasks, ${data.calendarEvents?.length || 0} cal`
+          );
+        } catch (err) {
+          logSync(false, `[${hub.label}] Pull failed: ${err.message}`);
+        }
+      }
+      toast(
+        okCount === hubs.length
+          ? `↓ Pulled ${okCount} connected Hub${okCount === 1 ? '' : 's'}`
+          : `↓ Pulled ${okCount}/${hubs.length} Hubs (check Sync log)`
       );
-      toast(`↓ Pulled live data from Google Workspace`);
-    } catch (err) {
-      logSync(false, `Pull failed: ${err.message}`);
-      toast(`Pull error: ${err.message}`);
     } finally {
       syncStatus.busy = false;
       await persistAndRender(null, { skipAutoPush: true });
@@ -312,43 +433,130 @@ const ctx = {
   },
 
   async pushGoogleData({ pushJournal = false, silent = false } = {}) {
-    if (!isSyncConfigured(state.settings)) return;
+    const hubs = getConfiguredHubs(state);
+    if (hubs.length === 0) return;
     syncStatus.busy = true;
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
+    let okCount = 0;
     try {
-      const res = await pushStateToGoogleWorkspace(
-        state.settings.webAppUrl,
-        state.settings.syncToken,
-        state,
-        { pushJournal }
-      );
-      state.settings.lastSyncedAt = res.syncedAt || new Date().toISOString();
-      logSync(true, `Pushed local state to Google Sheets${pushJournal ? ' + Journal Doc' : ''}`);
-      if (!silent) toast('↑ Pushed state to Google Sheets');
-    } catch (err) {
-      logSync(false, `Push failed: ${err.message}`);
-      if (!silent) toast(`Push error: ${err.message}`);
+      for (const hub of hubs) {
+        try {
+          const res = await pushHubStateToGoogleWorkspace(hub, state, {
+            pushJournal: pushJournal && hub.id === PERSONAL_HUB_ID
+          });
+          hub.lastSyncedAt = res.syncedAt || new Date().toISOString();
+          state.settings.lastSyncedAt = hub.lastSyncedAt;
+          okCount++;
+          logSync(true, `[${hub.label}] Pushed scoped state to Sheets`);
+        } catch (err) {
+          logSync(false, `[${hub.label}] Push failed: ${err.message}`);
+          if (!silent) toast(`[${hub.label}] Push error: ${err.message}`);
+        }
+      }
+      if (!silent && okCount > 0) {
+        toast(`↑ Pushed to ${okCount} Google Hub${okCount === 1 ? '' : 's'}`);
+      }
     } finally {
       syncStatus.busy = false;
       state.tombstones = state.tombstones || {};
-  await saveState(state);
+      await saveState(state);
       renderChrome();
       if (currentView === 'sync') renderCurrentView();
     }
   },
 
+  async addSharedHub({ label, webAppUrl, syncToken }) {
+    const hubs = ensureHubsInitialized(state);
+    const cleanUrl = webAppUrl.trim();
+    const existing = hubs.find((h) => h.id !== PERSONAL_HUB_ID && h.webAppUrl === cleanUrl);
+    let hub;
+    if (existing) {
+      existing.label = label;
+      existing.syncToken = syncToken.trim();
+      hub = existing;
+    } else {
+      hub = {
+        id: `hub_${Date.now().toString(36)}`,
+        label,
+        scope: 'shared',
+        webAppUrl: cleanUrl,
+        syncToken: syncToken.trim(),
+        lastSyncedAt: null,
+        remoteMeta: null
+      };
+      hubs.push(hub);
+    }
+    await persistAndRender(`Connected Shared Hub "${hub.label}"`, { skipAutoPush: true });
+    await ctx.testHubConnection(hub.id);
+    await ctx.pullSingleHub(hub.id);
+  },
+
+  removeSharedHub(hubId) {
+    const hub = getHubById(state, hubId);
+    if (!hub || hub.id === PERSONAL_HUB_ID) return;
+    if (!confirm(`Disconnect Shared Hub "${hub.label}" from this device? (Its Google Sheet & Docs remain untouched in Drive.)`)) {
+      return;
+    }
+    state.settings.hubs = state.settings.hubs.filter((h) => h.id !== hubId);
+    // Remove locally cached items belonging to the disconnected hub
+    state.projects = state.projects.filter((p) => p.hubId !== hubId);
+    state.tasks = state.tasks.filter((t) => t.hubId !== hubId);
+    state.pantryItems = state.pantryItems.filter((p) => p.hubId !== hubId);
+    state.periodicTasks = state.periodicTasks.filter((p) => p.hubId !== hubId);
+    state.calendarEvents = state.calendarEvents.filter((e) => e.hubId !== hubId);
+    persistAndRender(`Disconnected Shared Hub "${hub.label}"`, { skipAutoPush: true });
+  },
+
+  async openSharedHubInviteQr(hubId) {
+    const hub = getHubById(state, hubId);
+    if (!hub || hub.id === PERSONAL_HUB_ID || !isHubConfigured(hub)) {
+      toast('Configure the Shared Hub first');
+      return;
+    }
+    const collabName = prompt(
+      `Collaborator's name for "${hub.label}" (e.g. Alex)?\nWe'll mint a dedicated, revocable collaborator token for them:`,
+      state.settings.userProfile?.collaborators?.[0] || 'Partner'
+    );
+    if (collabName === null) return;
+
+    let inviteToken = hub.syncToken;
+    try {
+      toast(`Minting collaborator token for ${collabName.trim() || 'Collaborator'}...`);
+      const res = await issueRemoteInviteToken(hub.webAppUrl, hub.syncToken, collabName.trim() || 'Collaborator');
+      if (res.invite?.token) {
+        inviteToken = res.invite.token;
+        logSync(true, `[${hub.label}] Issued collaborator invite token for "${res.invite.name}"`);
+      }
+    } catch (err) {
+      logSync(false, `[${hub.label}] Token mint note: ${err.message} (using hub token)`);
+      toast(`Using hub token (${err.message})`);
+    }
+
+    activeQrContext = {
+      mode: 'join',
+      label: hub.label,
+      collaboratorName: collabName.trim() || 'Collaborator',
+      webAppUrl: hub.webAppUrl,
+      syncToken: inviteToken
+    };
+    const dlg = document.getElementById('dlg-qr');
+    renderQrModalBody();
+    if (!dlg.open) dlg.showModal();
+  },
+
   async runGoogleScraper() {
-    if (!isSyncConfigured(state.settings)) return;
+    const personal = getPersonalHub(state);
+    if (!isHubConfigured(personal)) return;
     syncStatus.busy = true;
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
     try {
-      const res = await runRemoteScraperAndPull(state.settings.webAppUrl, state.settings.syncToken, {
+      const res = await runRemoteScraperAndPull(personal.webAppUrl, personal.syncToken, {
         journalMode: state.settings.journalRouteMode || 'stamp',
         timeZone: getAppTz()
       });
-      if (res.data) applyPulledData(res.data);
+      if (res.data) applyHubPulledData(personal, res.data);
       const s = res.scrapeRes || {};
       const r = res.routeRes || {};
       const t = res.tasksRes || {};
@@ -370,17 +578,18 @@ const ctx = {
   },
 
   async syncGoogleTasks() {
-    if (!isSyncConfigured(state.settings)) {
-      toast('Configure Path A Google Sync first');
+    const personal = getPersonalHub(state);
+    if (!isHubConfigured(personal)) {
+      toast('Configure Personal Hub Google Sync first');
       return;
     }
     syncStatus.busy = true;
     renderChrome();
     if (currentView === 'sync') renderCurrentView();
     try {
-      await pushStateToGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, state);
-      const res = await syncRemoteGoogleTasks(state.settings.webAppUrl, state.settings.syncToken);
-      if (res.data) applyPulledData(res.data);
+      await pushHubStateToGoogleWorkspace(personal, state);
+      const res = await syncRemoteGoogleTasks(personal.webAppUrl, personal.syncToken);
+      if (res.data) applyHubPulledData(personal, res.data);
       const t = res.tasksRes || {};
       logSync(
         true,
@@ -397,15 +606,17 @@ const ctx = {
   },
 
   async syncProjectToGoogleTasks(projectId) {
-    if (!isSyncConfigured(state.settings)) {
-      toast('Connect Path A Google Sync in the COTS Sync tab to sync checklists to Google Tasks');
+    const proj = state.projects.find((p) => p.id === projectId);
+    const hub = getHubById(state, proj?.hubId || PERSONAL_HUB_ID);
+    if (!isHubConfigured(hub)) {
+      toast('Connect Google Sync in the COTS Sync tab to sync checklists to Google Tasks');
       return;
     }
     try {
       toast('Syncing project milestones with Google Tasks...');
-      await pushStateToGoogleWorkspace(state.settings.webAppUrl, state.settings.syncToken, state);
-      const res = await syncRemoteProjectToTasks(state.settings.webAppUrl, state.settings.syncToken, projectId);
-      if (res.data) applyPulledData(res.data);
+      await pushHubStateToGoogleWorkspace(hub, state);
+      const res = await syncRemoteProjectToTasks(hub.webAppUrl, hub.syncToken, projectId);
+      if (res.data) applyHubPulledData(hub, res.data);
       const r = res.res || {};
       logSync(
         true,
@@ -419,13 +630,207 @@ const ctx = {
   },
 
   openPhonePairingQr() {
-    if (!isSyncConfigured(state.settings)) {
-      toast('Save your Web App URL and SYNC_TOKEN first');
+    const personal = getPersonalHub(state);
+    if (!isHubConfigured(personal)) {
+      toast('Save your Personal Hub Web App URL and SYNC_TOKEN first');
       return;
     }
+    activeQrContext = {
+      mode: 'pair',
+      label: personal.label,
+      webAppUrl: personal.webAppUrl,
+      syncToken: personal.syncToken
+    };
     const dlg = document.getElementById('dlg-qr');
     renderQrModalBody();
     if (!dlg.open) dlg.showModal();
+  },
+
+  openCategoriesManager() {
+    const dlg = document.getElementById('dlg-categories');
+    renderCategoriesModalBody();
+    if (!dlg.open) dlg.showModal();
+    requestAnimationFrame(() => dlg.querySelector('#cat-new-name')?.focus());
+  },
+
+  addCategory(name, color) {
+    const clean = name.trim();
+    if (!clean) return;
+    if ((state.categories || []).some((c) => c.name.toLowerCase() === clean.toLowerCase())) {
+      toast(`Category "${clean}" already exists`);
+      return;
+    }
+    const maxOrder = (state.categories || []).reduce((m, c) => Math.max(m, c.sortOrder || 0), 0);
+    const cat = {
+      id: `CAT_${Date.now()}`,
+      name: clean,
+      color: color || '#2563eb',
+      sortOrder: maxOrder + 1,
+      updatedAt: new Date().toISOString()
+    };
+    state.categories.push(cat);
+    recordMutation(state, {
+      entityType: 'category',
+      entityId: cat.id,
+      field: '__create__',
+      oldVal: null,
+      newVal: cat,
+      changeWeight: 0,
+      label: `Added category "${clean}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Added category "${clean}"`);
+  },
+
+  updateCategory(catId, { name, color }) {
+    const cat = (state.categories || []).find((c) => c.id === catId);
+    if (!cat) return;
+    const nowIso = new Date().toISOString();
+
+    if (typeof name === 'string') {
+      const clean = name.trim();
+      if (!clean || clean === cat.name) {
+        if (color && color !== cat.color) {
+          const oldColor = cat.color;
+          cat.color = color;
+          cat.updatedAt = nowIso;
+          recordMutation(state, {
+            entityType: 'category',
+            entityId: cat.id,
+            field: 'color',
+            oldVal: oldColor,
+            newVal: color,
+            changeWeight: 0,
+            label: `Recolored category "${cat.name}"`,
+            timestamp: getRefIso()
+          });
+          persistAndRender(`Updated color for "${cat.name}"`);
+        }
+        return;
+      }
+      if (state.categories.some((c) => c.id !== catId && c.name.toLowerCase() === clean.toLowerCase())) {
+        toast(`Category "${clean}" already exists`);
+        return;
+      }
+      const oldName = cat.name;
+      cat.name = clean;
+      cat.updatedAt = nowIso;
+
+      // Cascade rename to all projects & idea bins using oldName
+      state.projects.forEach((p) => {
+        if (p.category === oldName) {
+          p.category = clean;
+          p.updatedAt = nowIso;
+          if (p.tabs?.Summary) {
+            p.tabs.Summary = p.tabs.Summary.replace(/^Category:\s*.+$/im, `Category: ${clean}`);
+          }
+        }
+      });
+      state.ideaBins.forEach((b) => {
+        if (b.suggestedCategory === oldName) {
+          b.suggestedCategory = clean;
+          b.updatedAt = nowIso;
+        }
+      });
+
+      recordMutation(state, {
+        entityType: 'category',
+        entityId: cat.id,
+        field: 'name',
+        oldVal: oldName,
+        newVal: clean,
+        changeWeight: 0,
+        label: `Renamed category "${oldName}" → "${clean}"`,
+        timestamp: getRefIso()
+      });
+      persistAndRender(`Renamed category "${oldName}" → "${clean}"`);
+      return;
+    }
+
+    if (color && color !== cat.color) {
+      const oldColor = cat.color;
+      cat.color = color;
+      cat.updatedAt = nowIso;
+      recordMutation(state, {
+        entityType: 'category',
+        entityId: cat.id,
+        field: 'color',
+        oldVal: oldColor,
+        newVal: color,
+        changeWeight: 0,
+        label: `Recolored category "${cat.name}"`,
+        timestamp: getRefIso()
+      });
+      persistAndRender(`Updated color for "${cat.name}"`);
+    }
+  },
+
+  deleteCategory(catId) {
+    if ((state.categories || []).length <= 1) {
+      toast('Keep at least one category');
+      return;
+    }
+    const idx = state.categories.findIndex((c) => c.id === catId);
+    if (idx < 0) return;
+    const cat = state.categories[idx];
+    const remaining = state.categories.filter((c) => c.id !== catId);
+    const fallbackName = remaining[0].name;
+    const affected = state.projects.filter((p) => p.category === cat.name);
+
+    if (affected.length > 0) {
+      const ok = confirm(
+        `"${cat.name}" is used by ${affected.length} project(s). Delete it and reassign them to "${fallbackName}"?`
+      );
+      if (!ok) return;
+      const nowIso = new Date().toISOString();
+      affected.forEach((p) => {
+        p.category = fallbackName;
+        p.updatedAt = nowIso;
+      });
+    }
+
+    state.categories.splice(idx, 1);
+    recordTombstone('category', cat.id);
+    recordMutation(state, {
+      entityType: 'category',
+      entityId: cat.id,
+      field: '__delete__',
+      oldVal: cat,
+      newVal: null,
+      changeWeight: 0,
+      label: `Deleted category "${cat.name}"`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(
+      affected.length > 0
+        ? `Deleted "${cat.name}" (reassigned ${affected.length} project(s) → ${fallbackName})`
+        : `Deleted category "${cat.name}"`
+    );
+  },
+
+  changeProjectCategory(projectId, newCategory) {
+    const proj = state.projects.find((p) => p.id === projectId);
+    if (!proj || !newCategory || proj.category === newCategory) return;
+    const oldCat = proj.category;
+    proj.category = newCategory;
+    proj.updatedAt = new Date().toISOString();
+    if (proj.tabs?.Summary) {
+      proj.tabs.Summary = /^Category:/im.test(proj.tabs.Summary)
+        ? proj.tabs.Summary.replace(/^Category:\s*.+$/im, `Category: ${newCategory}`)
+        : `Category: ${newCategory}\n${proj.tabs.Summary}`;
+    }
+    recordMutation(state, {
+      entityType: 'project',
+      entityId: proj.id,
+      projectId: proj.id,
+      field: 'category',
+      oldVal: oldCat,
+      newVal: newCategory,
+      changeWeight: 0.25,
+      label: `Moved "${proj.title}" category ${oldCat} → ${newCategory}`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Changed category → ${newCategory}`);
   },
 
   openProject(projectId) {
@@ -478,17 +883,106 @@ const ctx = {
     const crossMsg = crossCount > 0 ? ` + cross-routed ${crossCount} >> note(s)` : '';
     persistAndRender(`Saved ${tabName} tab (Δ${diff.deltaAbs} chars, weight +${diff.weight})${crossMsg}`);
 
-    // Push directly into real Google Doc tab if connected!
-    if (isSyncConfigured(state.settings) && proj.docId) {
-      updateRemoteDocTab(state.settings.webAppUrl, state.settings.syncToken, {
+    // Push directly into real Google Doc tab on this project's owning Hub if connected!
+    const hub = getHubById(state, proj.hubId || PERSONAL_HUB_ID);
+    if (isHubConfigured(hub) && proj.docId) {
+      updateRemoteDocTab(hub.webAppUrl, hub.syncToken, {
         docId: proj.docId,
         projectId: proj.id,
         tabName,
         text: proj.tabs[tabName]
       })
-        .then(() => logSync(true, `Synced [${tabName}] tab to Google Doc "${proj.title}"`))
-        .catch((err) => logSync(false, `Doc tab push failed: ${err.message}`));
+        .then(() => logSync(true, `[${hub.label}] Synced [${tabName}] tab to "${proj.title}"`))
+        .catch((err) => logSync(false, `[${hub.label}] Doc tab push failed: ${err.message}`));
     }
+  },
+
+  appendSharedProjectLog(projectId, entryText) {
+    const proj = state.projects.find((p) => p.id === projectId);
+    if (!proj || !entryText) return;
+    const actor = getUserDisplayName(state);
+    const dateDot = formatYmdDot(getRefNowMs(), getAppTz());
+    const oldLog = proj.tabs?.Log || '';
+    const block = `--- ${dateDot} · ${actor} ---\n${entryText.trim()}`;
+    proj.tabs = proj.tabs || {};
+    proj.tabs.Log = oldLog ? `${oldLog}\n\n${block}` : block;
+    proj.updatedBy = actor;
+    proj.updatedAt = new Date().toISOString();
+
+    recordMutation(state, {
+      entityType: 'project',
+      entityId: projectId,
+      projectId,
+      field: 'tab:Log',
+      oldVal: oldLog,
+      newVal: proj.tabs.Log,
+      changeWeight: 1.2,
+      label: `${actor} appended to ${proj.title} [Log]`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Appended note to "${proj.title}" Log`);
+
+    const hub = getHubById(state, proj.hubId || PERSONAL_HUB_ID);
+    if (isHubConfigured(hub) && proj.docId) {
+      appendRemoteDocLog(hub.webAppUrl, hub.syncToken, {
+        docId: proj.docId,
+        projectId: proj.id,
+        entryText,
+        actorName: actor
+      })
+        .then(() => logSync(true, `[${hub.label}] Appended safe Log entry to "${proj.title}"`))
+        .catch((err) => logSync(false, `[${hub.label}] Append Log failed: ${err.message}`));
+    }
+  },
+
+  cycleTaskAssignee(taskId) {
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const cycle = ['Unassigned', ...getDriCycleList(state).filter((x) => x !== 'Unassigned')];
+    const oldVal = task.assignee || 'Unassigned';
+    const nextVal = cycle[(cycle.indexOf(oldVal) + 1) % cycle.length];
+    task.assignee = nextVal === 'Unassigned' ? '' : nextVal;
+    task.updatedBy = getUserDisplayName(state);
+    task.updatedAt = new Date().toISOString();
+    recordMutation(state, {
+      entityType: 'task',
+      entityId: task.id,
+      projectId: task.projectId,
+      field: 'assignee',
+      oldVal,
+      newVal: task.assignee,
+      changeWeight: 0.2,
+      label: `Assigned "${task.title}" → ${nextVal}`,
+      timestamp: getRefIso()
+    });
+    persistAndRender(`Assigned "${task.title}" → ${nextVal}`);
+  },
+
+  moveProjectToHub(projectId, targetHubId) {
+    const proj = state.projects.find((p) => p.id === projectId);
+    if (!proj) return;
+    const oldHubId = proj.hubId || PERSONAL_HUB_ID;
+    const newHubId = targetHubId || PERSONAL_HUB_ID;
+    if (oldHubId === newHubId) return;
+
+    const targetHub = getHubById(state, newHubId);
+    const nowIso = new Date().toISOString();
+    // Tombstone in old hub so it doesn't stay duplicated across both Sheets
+    recordTombstone('project', proj.id, oldHubId);
+    proj.hubId = newHubId;
+    proj.updatedBy = getUserDisplayName(state);
+    proj.updatedAt = nowIso;
+
+    // Move all child tasks to target hub too
+    state.tasks
+      .filter((t) => t.projectId === projectId)
+      .forEach((t) => {
+        recordTombstone('task', t.id, oldHubId);
+        t.hubId = newHubId;
+        t.updatedAt = nowIso;
+      });
+
+    persistAndRender(`Moved "${proj.title}" → ${targetHub.label}`);
   },
 
   addProjectLink(projectId, { type, label, url }) {
@@ -515,6 +1009,7 @@ const ctx = {
     const maxRank = projTasks.reduce((m, t) => Math.max(m, t.lexorank || 0), 0);
     const newTask = {
       id: `T_${Date.now()}`,
+      hubId: proj.hubId || PERSONAL_HUB_ID,
       projectId,
       title,
       status: 'todo',
@@ -523,6 +1018,8 @@ const ctx = {
       executionMode,
       dueAt: null,
       lexorank: maxRank + 1000,
+      assignee: '',
+      updatedBy: getUserDisplayName(state),
       updatedAt: new Date().toISOString()
     };
     state.tasks.push(newTask);
@@ -560,12 +1057,14 @@ const ctx = {
     if (newStatus === 'done') {
       state.completionsLog.push({
         id: `CMP_${Date.now()}`,
+        hubId: task.hubId || PERSONAL_HUB_ID,
         itemId: task.id,
         itemTitle: task.title,
         projectId: task.projectId,
         category: 'Task',
         completedAt: getRefIso(),
-        source: 'app'
+        source: 'app',
+        completedBy: getUserDisplayName(state)
       });
     }
 
@@ -605,9 +1104,10 @@ const ctx = {
   cycleCalendarDri(evId, field) {
     const ev = state.calendarEvents.find((e) => e.id === evId);
     if (!ev) return;
-    const order = ['Me', 'Partner', 'Unassigned'];
+    const order = getDriCycleList(state);
     const oldVal = ev[field] || 'Unassigned';
-    const nextVal = order[(order.indexOf(oldVal) + 1) % order.length];
+    const curIdx = order.findIndex((x) => x.toLowerCase() === String(oldVal).toLowerCase());
+    const nextVal = order[(curIdx + 1) % order.length];
     ev[field] = nextVal;
 
     recordMutation(state, {
@@ -620,25 +1120,25 @@ const ctx = {
       label: `${ev.title} ${field === 'dropoffDri' ? 'Dropoff' : 'Pickup'} DRI → ${nextVal}`,
       timestamp: getRefIso()
     });
-    const alarmNote =
-      nextVal === 'Me'
-        ? field === 'pickupDri'
-          ? ' (Scheduled companion before-end pickup alarm!)'
-          : ' (Scheduled before-start alarm!)'
-        : ' (No alarm on your device)';
+    const mine = isDriMine(nextVal, state);
+    const alarmNote = mine
+      ? field === 'pickupDri'
+        ? ' (Scheduled companion before-end pickup alarm!)'
+        : ' (Scheduled before-start alarm!)'
+      : ' (No alarm on your device)';
     persistAndRender(`${ev.title}: ${field === 'dropoffDri' ? 'Dropoff' : 'Pickup'} → ${nextVal}${alarmNote}`, {
       skipAutoPush: true
     });
 
-    // Update real Google Calendar event & companion before-end reminder if connected!
-    if (isSyncConfigured(state.settings) && !ev.id.startsWith('CAL-')) {
-      updateRemoteCalendarDri(state.settings.webAppUrl, state.settings.syncToken, {
+    const hub = getHubById(state, ev.hubId || PERSONAL_HUB_ID);
+    if (isHubConfigured(hub) && !ev.id.startsWith('CAL-')) {
+      updateRemoteCalendarDri(hub.webAppUrl, hub.syncToken, {
         eventId: ev.id,
         dropoffDri: ev.dropoffDri,
         pickupDri: ev.pickupDri
       })
-        .then(() => logSync(true, `Updated Google Calendar DRI & companion alarm for "${ev.title}"`))
-        .catch((err) => logSync(false, `Calendar DRI update failed: ${err.message}`));
+        .then(() => logSync(true, `[${hub.label}] Updated Google Calendar DRI & companion alarm for "${ev.title}"`))
+        .catch((err) => logSync(false, `[${hub.label}] Calendar DRI update failed: ${err.message}`));
     }
   },
 
@@ -945,25 +1445,50 @@ const ctx = {
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
 
     const src = ordered[fromIdx].project;
-    src.updatedAt = new Date().toISOString();
+    const shared = isSharedItem(src);
+    const nowIso = new Date().toISOString();
     const preset = state.settings.scorePreset;
 
+    const setPrefOrProj = (field, newVal, label) => {
+      if (shared) {
+        // Save per-user ordering privately in Personal Hub User_Project_Prefs!
+        state.userProjectPrefs = state.userProjectPrefs || {};
+        const prevPref = state.userProjectPrefs[src.id] || { projectId: src.id };
+        const oldVal = prevPref[field] ?? src[field];
+        state.userProjectPrefs[src.id] = { ...prevPref, projectId: src.id, [field]: newVal, updatedAt: nowIso };
+        recordMutation(state, {
+          entityType: 'pref',
+          entityId: src.id,
+          projectId: src.id,
+          field,
+          oldVal,
+          newVal,
+          changeWeight: 0,
+          label: `${label} (personal order)`,
+          timestamp: getRefIso()
+        });
+      } else {
+        const oldVal = src[field];
+        src[field] = newVal;
+        src.updatedAt = nowIso;
+        recordMutation(state, {
+          entityType: 'project',
+          entityId: src.id,
+          projectId: src.id,
+          field,
+          oldVal,
+          newVal,
+          changeWeight: 0.25,
+          label,
+          timestamp: getRefIso()
+        });
+      }
+    };
+
     if (preset === 'manual') {
-      const prevRank = toIdx > 0 ? ordered[toIdx - 1].project.lexorank : null;
-      const nextRank = ordered[toIdx].project.lexorank;
-      const oldRank = src.lexorank;
-      src.lexorank = rankBetween(prevRank, nextRank);
-      recordMutation(state, {
-        entityType: 'project',
-        entityId: src.id,
-        projectId: src.id,
-        field: 'lexorank',
-        oldVal: oldRank,
-        newVal: src.lexorank,
-        changeWeight: 0.25,
-        label: `Reordered "${src.title}"`,
-        timestamp: getRefIso()
-      });
+      const prevRank = toIdx > 0 ? getEffectiveProjectPrefs(ordered[toIdx - 1].project, state).lexorank : null;
+      const nextRank = getEffectiveProjectPrefs(ordered[toIdx].project, state).lexorank;
+      setPrefOrProj('lexorank', rankBetween(prevRank, nextRank), `Reordered "${src.title}"`);
     } else {
       const aboveScore = toIdx > 0 ? ordered[toIdx - 1].metrics.score : Math.min(1, ordered[0].metrics.score + 0.08);
       const belowScore = ordered[toIdx].metrics.score;
@@ -971,22 +1496,12 @@ const ctx = {
       const currentScore = ordered[fromIdx].metrics.score;
       const wM = WEIGHT_PRESETS[preset]?.m || 0.25;
       const deltaBoost = (desiredScore - currentScore) / Math.max(0.1, wM);
-      const oldBoost = src.manualBoost || 0;
-      src.manualBoost = Number(Math.max(-0.5, Math.min(0.8, oldBoost + deltaBoost)).toFixed(3));
-      recordMutation(state, {
-        entityType: 'project',
-        entityId: src.id,
-        projectId: src.id,
-        field: 'manualBoost',
-        oldVal: oldBoost,
-        newVal: src.manualBoost,
-        changeWeight: 0.25,
-        label: `Adjusted priority boost for "${src.title}"`,
-        timestamp: getRefIso()
-      });
+      const oldBoost = getEffectiveProjectPrefs(src, state).manualBoost || 0;
+      const newBoost = Number(Math.max(-0.5, Math.min(0.8, oldBoost + deltaBoost)).toFixed(3));
+      setPrefOrProj('manualBoost', newBoost, `Adjusted priority boost for "${src.title}"`);
     }
     selectedProjectId = src.id;
-    persistAndRender(`Moved "${src.title}"`);
+    persistAndRender(`Moved "${src.title}"${shared ? ' (saved to your Personal Focus order)' : ''}`);
   },
 
   moveProjectByDirection(projectId, delta) {
@@ -997,35 +1512,59 @@ const ctx = {
     if (targetIdx < 0 || targetIdx >= ordered.length) return;
 
     const src = ordered[idx].project;
-    src.updatedAt = new Date().toISOString();
+    const shared = isSharedItem(src);
+    const nowIso = new Date().toISOString();
     const preset = state.settings.scorePreset;
+
+    const setPrefOrProj = (field, newVal, label) => {
+      if (shared) {
+        state.userProjectPrefs = state.userProjectPrefs || {};
+        const prevPref = state.userProjectPrefs[src.id] || { projectId: src.id };
+        const oldVal = prevPref[field] ?? src[field];
+        state.userProjectPrefs[src.id] = { ...prevPref, projectId: src.id, [field]: newVal, updatedAt: nowIso };
+        recordMutation(state, {
+          entityType: 'pref',
+          entityId: src.id,
+          projectId: src.id,
+          field,
+          oldVal,
+          newVal,
+          changeWeight: 0,
+          label: `${label} (personal order)`,
+          timestamp: getRefIso()
+        });
+      } else {
+        const oldVal = src[field];
+        src[field] = newVal;
+        src.updatedAt = nowIso;
+        recordMutation(state, {
+          entityType: 'project',
+          entityId: src.id,
+          projectId: src.id,
+          field,
+          oldVal,
+          newVal,
+          changeWeight: 0.25,
+          label,
+          timestamp: getRefIso()
+        });
+      }
+    };
 
     if (preset === 'manual') {
       const prevRank =
         delta < 0
           ? targetIdx > 0
-            ? ordered[targetIdx - 1].project.lexorank
+            ? getEffectiveProjectPrefs(ordered[targetIdx - 1].project, state).lexorank
             : null
-          : ordered[targetIdx].project.lexorank;
+          : getEffectiveProjectPrefs(ordered[targetIdx].project, state).lexorank;
       const nextRank =
         delta < 0
-          ? ordered[targetIdx].project.lexorank
+          ? getEffectiveProjectPrefs(ordered[targetIdx].project, state).lexorank
           : targetIdx + 1 < ordered.length
-          ? ordered[targetIdx + 1].project.lexorank
+          ? getEffectiveProjectPrefs(ordered[targetIdx + 1].project, state).lexorank
           : null;
-      const oldRank = src.lexorank;
-      src.lexorank = rankBetween(prevRank, nextRank);
-      recordMutation(state, {
-        entityType: 'project',
-        entityId: src.id,
-        projectId: src.id,
-        field: 'lexorank',
-        oldVal: oldRank,
-        newVal: src.lexorank,
-        changeWeight: 0.25,
-        label: `Moved "${src.title}" ${delta < 0 ? 'up' : 'down'}`,
-        timestamp: getRefIso()
-      });
+      setPrefOrProj('lexorank', rankBetween(prevRank, nextRank), `Moved "${src.title}" ${delta < 0 ? 'up' : 'down'}`);
     } else {
       const targetScore = ordered[targetIdx].metrics.score;
       const neighborScore =
@@ -1039,19 +1578,9 @@ const ctx = {
       const desiredScore = (targetScore + neighborScore) / 2;
       const wM = WEIGHT_PRESETS[preset]?.m || 0.25;
       const deltaBoost = (desiredScore - ordered[idx].metrics.score) / Math.max(0.1, wM);
-      const oldBoost = src.manualBoost || 0;
-      src.manualBoost = Number(Math.max(-0.5, Math.min(0.8, oldBoost + deltaBoost)).toFixed(3));
-      recordMutation(state, {
-        entityType: 'project',
-        entityId: src.id,
-        projectId: src.id,
-        field: 'manualBoost',
-        oldVal: oldBoost,
-        newVal: src.manualBoost,
-        changeWeight: 0.25,
-        label: `Boosted "${src.title}" ${delta < 0 ? 'up' : 'down'}`,
-        timestamp: getRefIso()
-      });
+      const oldBoost = getEffectiveProjectPrefs(src, state).manualBoost || 0;
+      const newBoost = Number(Math.max(-0.5, Math.min(0.8, oldBoost + deltaBoost)).toFixed(3));
+      setPrefOrProj('manualBoost', newBoost, `Boosted "${src.title}" ${delta < 0 ? 'up' : 'down'}`);
     }
     selectedProjectId = src.id;
     persistAndRender();
@@ -1126,12 +1655,17 @@ const ctx = {
   },
 
   async resetDemoState() {
+    const savedHubs = JSON.parse(JSON.stringify(state.settings.hubs || []));
+    const savedProfile = JSON.parse(JSON.stringify(state.settings.userProfile || { displayName: 'Me', collaborators: ['Partner'] }));
     const savedUrl = state.settings.webAppUrl || '';
     const savedToken = state.settings.syncToken || '';
     await clearState();
     state = createSeedState();
+    state.settings.hubs = savedHubs;
+    state.settings.userProfile = savedProfile;
     state.settings.webAppUrl = savedUrl;
     state.settings.syncToken = savedToken;
+    ensureHubsInitialized(state);
     await persistAndRender('Reset to 2026-06-12 demo dataset', { skipAutoPush: true });
   },
 
@@ -1150,12 +1684,15 @@ const ctx = {
   }
 };
 
-async function createTemplateProject({ title, category, primaryTag, dueAt, priority, summary, initialLog = '' }) {
-  // If Path A Google Sync is configured, clone the REAL 4-tab template in Google Drive!
-  if (isSyncConfigured(state.settings)) {
+async function createTemplateProject({ title, category, primaryTag, dueAt, priority, summary, initialLog = '', hubId = PERSONAL_HUB_ID }) {
+  const targetHubId = hubId || PERSONAL_HUB_ID;
+  const targetHub = getHubById(state, targetHubId);
+
+  // If the selected Hub is connected to Google Workspace, clone its REAL 4-tab template in Drive!
+  if (isHubConfigured(targetHub)) {
     try {
-      toast(`Cloning Project_Template in Google Drive for "${title}"...`);
-      const remoteProj = await createRemoteProjectDoc(state.settings.webAppUrl, state.settings.syncToken, {
+      toast(`Cloning Project_Template in [${targetHub.label}] Drive for "${title}"...`);
+      const remoteProj = await createRemoteProjectDoc(targetHub.webAppUrl, targetHub.syncToken, {
         title,
         category,
         primaryTag,
@@ -1164,11 +1701,12 @@ async function createTemplateProject({ title, category, primaryTag, dueAt, prior
         summary,
         initialLog
       });
+      remoteProj.hubId = targetHub.id;
       state.projects.unshift(remoteProj);
-      logSync(true, `Cloned live Google Doc for "${remoteProj.title}"`);
+      logSync(true, `[${targetHub.label}] Cloned live Google Doc for "${remoteProj.title}"`);
       return remoteProj;
     } catch (err) {
-      logSync(false, `Remote clone failed (created locally): ${err.message}`);
+      logSync(false, `[${targetHub.label}] Remote clone failed (created locally): ${err.message}`);
     }
   }
 
@@ -1183,8 +1721,10 @@ async function createTemplateProject({ title, category, primaryTag, dueAt, prior
   const tz = getAppTz();
   const dueDot = dueAt ? formatYmdDot(dueAt, tz, getRefNowMs()) : null;
   const dateDot = formatYmdDot(nowIso, tz);
+  const actor = getUserDisplayName(state);
   const project = {
     id,
+    hubId: targetHubId,
     title,
     category: category || 'Personal',
     primaryTag: slug || id.toLowerCase(),
@@ -1197,6 +1737,8 @@ async function createTemplateProject({ title, category, primaryTag, dueAt, prior
     docId: '',
     docUrl: `https://docs.google.com/document/d/demo-${slug}/edit`,
     links: [{ type: 'gdoc', label: `${title} (4-Tab Doc)`, url: `https://docs.google.com/document/d/demo-${slug}/edit` }],
+    ownerId: actor,
+    updatedBy: actor,
     createdAt: nowIso,
     updatedAt: new Date().toISOString(),
     tabs: {
@@ -1369,13 +1911,142 @@ async function handleQuickCaptureSubmit(e) {
   persistAndRender(null, { pushJournal: alsoJournal || parsed.kind === 'inbox_note' });
 }
 
+function renderCategoriesModalBody() {
+  const body = document.getElementById('categories-modal-body');
+  const cats = (state.categories || []).slice().sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
+  const palette = ['#0d9488', '#ea580c', '#e11d48', '#16a34a', '#0284c7', '#9333ea', '#ca8a04', '#475569'];
+  const usedColors = new Set(cats.map((c) => (c.color || '').toLowerCase()));
+  const nextColor = palette.find((col) => !usedColors.has(col)) || '#0d9488';
+
+  body.innerHTML = `
+    <form id="cat-add-form" style="display:flex;gap:8px;align-items:center;margin-bottom:14px">
+      <input
+        type="color"
+        id="cat-new-color"
+        value="${nextColor}"
+        title="Pick category color"
+        style="width:38px;height:36px;padding:2px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);cursor:pointer"
+      />
+      <input
+        type="text"
+        id="cat-new-name"
+        class="input"
+        style="flex:1"
+        required
+        placeholder="New category name (e.g. Finance, Health, Garden)..."
+      />
+      <button type="submit" class="btn btn-primary btn-sm">+ Add</button>
+    </form>
+
+    <div class="row-list">
+      ${cats
+        .map((c) => {
+          const count = state.projects.filter((p) => p.category === c.name).length;
+          return `
+            <div class="row-item">
+              <div class="row-main" style="flex:1">
+                <input
+                  type="color"
+                  value="${esc(c.color || '#2563eb')}"
+                  data-cat-color="${c.id}"
+                  title="Change color for ${esc(c.name)}"
+                  style="width:32px;height:30px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--bg-input);cursor:pointer;flex:0 0 auto"
+                />
+                <input
+                  type="text"
+                  class="input"
+                  value="${esc(c.name)}"
+                  data-cat-name="${c.id}"
+                  aria-label="Category name"
+                  style="flex:1;padding:4px 8px"
+                />
+              </div>
+              <div class="toolbar-group">
+                <span class="badge">${count} proj</span>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-ghost"
+                  data-cat-delete="${c.id}"
+                  title="Delete category"
+                  ${cats.length <= 1 ? 'disabled' : ''}
+                >✕</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+
+  body.querySelector('#cat-add-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const nameInp = body.querySelector('#cat-new-name');
+    const colInp = body.querySelector('#cat-new-color');
+    ctx.addCategory(nameInp.value, colInp.value);
+    renderCategoriesModalBody();
+    requestAnimationFrame(() => body.querySelector('#cat-new-name')?.focus());
+  });
+
+  body.querySelectorAll('[data-cat-color]').forEach((inp) =>
+    inp.addEventListener('change', () => {
+      ctx.updateCategory(inp.dataset.catColor, { color: inp.value });
+      renderCategoriesModalBody();
+    })
+  );
+
+  body.querySelectorAll('[data-cat-name]').forEach((inp) =>
+    inp.addEventListener('change', () => {
+      ctx.updateCategory(inp.dataset.catName, { name: inp.value });
+      renderCategoriesModalBody();
+    })
+  );
+
+  body.querySelectorAll('[data-cat-delete]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      ctx.deleteCategory(btn.dataset.catDelete);
+      renderCategoriesModalBody();
+    })
+  );
+}
+
+function buildActiveQrUrl(targetUrl) {
+  const personal = getPersonalHub(state);
+  const q = activeQrContext || {
+    mode: 'pair',
+    label: personal.label,
+    webAppUrl: personal.webAppUrl,
+    syncToken: personal.syncToken
+  };
+  if (q.mode === 'join') {
+    return buildSharedHubJoinUrl(targetUrl, {
+      label: q.label,
+      webAppUrl: q.webAppUrl,
+      syncToken: q.syncToken
+    });
+  }
+  return buildPairingUrl(targetUrl, q.webAppUrl, q.syncToken);
+}
+
 function renderQrModalBody() {
   const body = document.getElementById('qr-modal-body');
+  const titleEl = document.getElementById('dlg-qr-title');
   const currentUrl = window.location.origin + window.location.pathname;
   const defaultTarget = state.settings.phoneAppUrl || currentUrl;
+  const isJoin = activeQrContext?.mode === 'join';
+
+  if (titleEl) {
+    titleEl.textContent = isJoin
+      ? `👥 Invite Collaborator to "${activeQrContext.label}"`
+      : '📱 Phone Quick-Pairing QR Code (Personal Hub)';
+  }
 
   body.innerHTML = `
     <div class="form-grid">
+      ${
+        isJoin
+          ? `<div class="row-item ramp-calm small"><span>Scanning this QR adds <strong>ONLY</strong> the Shared Hub <strong>${esc(activeQrContext.label)}</strong>${activeQrContext.collaboratorName ? ` (for ${esc(activeQrContext.collaboratorName)})` : ''} — your Personal Hub stays completely private!</span></div>`
+          : ''
+      }
       <label class="field">
         <span>Target App URL for Phone (your GitHub Pages / Netlify HTTPS URL, or PC Wi-Fi IP)</span>
         <input
@@ -1410,7 +2081,7 @@ function renderQrModalBody() {
     }
 
     try {
-      const pairUrl = buildPairingUrl(targetUrl, state.settings.webAppUrl, state.settings.syncToken);
+      const pairUrl = buildActiveQrUrl(targetUrl);
       const { svg, version, size } = renderQrSvg(pairUrl, { quiet: 4, pixelSize: 248 });
       frame.innerHTML = `
         <div class="qr-svg-wrap">${svg}</div>
@@ -1483,9 +2154,9 @@ function renderTimeMachineBody() {
 
   body.querySelectorAll('[data-revert-batch]').forEach((btn) =>
     btn.addEventListener('click', () => {
-      const reverted = revertHourlyBatch(state, btn.dataset.revertBatch);
+      const reverted = revertHourlyBatch(state, btn.dataset.revertBatch, getUserDisplayName(state));
       if (reverted) {
-        persistAndRender(`Rolled back 1-hour batch (${reverted.ops.length} coalesced ops)`);
+        persistAndRender(`Rolled back your 1-hour batch (${reverted.ops.length} coalesced ops)`);
         renderTimeMachineBody();
       }
     })
@@ -1529,6 +2200,19 @@ function setupGlobalEvents() {
   const npDlg = document.getElementById('dlg-new-project');
   document.getElementById('btn-new-project').addEventListener('click', () => {
     document.getElementById('new-project-form').reset();
+    // Dynamically populate Hub & Category selects
+    const hubSelect = document.getElementById('np-hub');
+    if (hubSelect) {
+      const hubs = getAllHubs(state);
+      hubSelect.innerHTML = hubs
+        .map((h) => `<option value="${esc(h.id)}">${h.id === PERSONAL_HUB_ID ? '🔒 ' : '👥 '}${esc(h.label)}</option>`)
+        .join('');
+    }
+    const catSelect = document.getElementById('np-category');
+    if (catSelect) {
+      const names = Object.keys(getCategoryMap(state));
+      catSelect.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    }
     npDlg.showModal();
     requestAnimationFrame(() => document.getElementById('np-title')?.focus());
   });
@@ -1536,6 +2220,7 @@ function setupGlobalEvents() {
     e.preventDefault();
     npDlg.close();
     const proj = await createTemplateProject({
+      hubId: document.getElementById('np-hub')?.value || PERSONAL_HUB_ID,
       title: document.getElementById('np-title').value.trim(),
       category: document.getElementById('np-category').value,
       primaryTag: document.getElementById('np-tag').value.trim(),
@@ -1564,9 +2249,9 @@ function setupGlobalEvents() {
     const urlInput = document.getElementById('dlg-qr')?.querySelector('#qr-target-url');
     const targetUrl = (urlInput?.value || window.location.origin + window.location.pathname).trim();
     try {
-      const pairUrl = buildPairingUrl(targetUrl, state.settings.webAppUrl, state.settings.syncToken);
+      const pairUrl = buildActiveQrUrl(targetUrl);
       await navigator.clipboard.writeText(pairUrl);
-      toast('Copied phone pairing link to clipboard!');
+      toast(activeQrContext?.mode === 'join' ? 'Copied Shared Hub Invite link!' : 'Copied phone pairing link!');
     } catch (err) {
       toast(`Copy failed: ${err.message}`);
     }
@@ -1643,18 +2328,32 @@ async function init() {
     remoteMeta: null,
     ...state.settings
   };
+  ensureHubsInitialized(state);
+  // Ensure categories list exists for users upgrading from earlier local IndexedDB state
+  if (!Array.isArray(state.categories) || state.categories.length === 0) {
+    const nowIso = new Date().toISOString();
+    state.categories = DEFAULT_CATEGORIES.map((c) => ({ ...c, hubId: PERSONAL_HUB_ID, updatedAt: nowIso }));
+  }
   repairCorruptedDates(state);
 
-  // Handle 1-scan Phone Pairing QR (#pair=...) and immediately scrub credentials from URL bar
+  // Handle 1-scan Personal Phone Pairing (#pair=...) OR Shared Hub Invite (#join=...)
   const paired = parsePairingHash(window.location.hash);
+  const joined = parseJoinHubHash(window.location.hash);
   if (paired) {
+    const personal = getPersonalHub(state);
+    personal.webAppUrl = paired.webAppUrl;
+    personal.syncToken = paired.syncToken;
     state.settings.webAppUrl = paired.webAppUrl;
     state.settings.syncToken = paired.syncToken;
     history.replaceState(null, '', window.location.pathname + window.location.search);
-    logSync(true, 'Paired via QR code / pairing link (URL hash scrubbed)');
+    logSync(true, 'Paired Personal Hub via QR code (URL hash scrubbed)');
+  } else if (joined) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    logSync(true, `Joining Shared Hub "${joined.label}" via Invite QR (URL hash scrubbed)`);
   }
 
   state.tombstones = state.tombstones || {};
+  state.tombstonesByHub = state.tombstonesByHub || {};
   await saveState(state);
 
   const params = new URLSearchParams(window.location.search);
@@ -1670,16 +2369,29 @@ async function init() {
   if (paired) {
     toast('📱 Phone paired! Pulling live data from Google Workspace...');
     ctx.pullGoogleData();
+  } else if (joined) {
+    toast(`👥 Joining Shared Hub "${joined.label}"...`);
+    ctx.addSharedHub(joined);
   }
 
   window.addEventListener('hashchange', async () => {
     const p = parsePairingHash(window.location.hash);
-    if (!p) return;
-    state.settings.webAppUrl = p.webAppUrl;
-    state.settings.syncToken = p.syncToken;
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    await persistAndRender('📱 Phone paired! Pulling live data...', { skipAutoPush: true });
-    ctx.pullGoogleData();
+    if (p) {
+      const personal = getPersonalHub(state);
+      personal.webAppUrl = p.webAppUrl;
+      personal.syncToken = p.syncToken;
+      state.settings.webAppUrl = p.webAppUrl;
+      state.settings.syncToken = p.syncToken;
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      await persistAndRender('📱 Phone paired! Pulling live data...', { skipAutoPush: true });
+      ctx.pullGoogleData();
+      return;
+    }
+    const j = parseJoinHubHash(window.location.hash);
+    if (j) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      await ctx.addSharedHub(j);
+    }
   });
 
   const shared = [params.get('capture_title'), params.get('capture_text'), params.get('capture_url')]

@@ -1,5 +1,6 @@
 // Multi-factor Bubble-Up Scoring Engine + Doc Snapshot Diff Magnitude
 
+import { getEffectiveProjectPrefs } from './hubs.js';
 import { calendarDaysDiff, DEFAULT_TIME_ZONE, formatYmdDot } from './ui.js';
 
 export const WEIGHT_PRESETS = {
@@ -10,15 +11,45 @@ export const WEIGHT_PRESETS = {
   manual: { label: 'Manual Focus Stack', u: 0.0, m: 1.0, a: 0.0, r: 0.0 }
 };
 
-export const CATEGORY_COLORS = {
-  Hardware: '#2563eb',
-  Home: '#059669',
-  Work: '#7c3aed',
-  Travel: '#0891b2',
-  Family: '#db2777',
-  Learning: '#d97706',
-  Personal: '#4f46e5'
-};
+export const DEFAULT_CATEGORIES = [
+  { id: 'CAT-1', name: 'Hardware', color: '#2563eb', sortOrder: 1 },
+  { id: 'CAT-2', name: 'Home', color: '#059669', sortOrder: 2 },
+  { id: 'CAT-3', name: 'Work', color: '#7c3aed', sortOrder: 3 },
+  { id: 'CAT-4', name: 'Travel', color: '#0891b2', sortOrder: 4 },
+  { id: 'CAT-5', name: 'Family', color: '#db2777', sortOrder: 5 },
+  { id: 'CAT-6', name: 'Learning', color: '#d97706', sortOrder: 6 },
+  { id: 'CAT-7', name: 'Personal', color: '#4f46e5', sortOrder: 7 }
+];
+
+export const CATEGORY_COLORS = Object.fromEntries(DEFAULT_CATEGORIES.map((c) => [c.name, c.color]));
+
+export function getCategoryColor(name, state) {
+  if (!name) return '#2563eb';
+  const list = state?.categories;
+  if (Array.isArray(list) && list.length > 0) {
+    const found = list.find((c) => c.name.toLowerCase() === String(name).toLowerCase());
+    if (found && found.color) return found.color;
+  }
+  return CATEGORY_COLORS[name] || tagColor(name);
+}
+
+export function getCategoryMap(state) {
+  const map = {};
+  const list = Array.isArray(state?.categories) && state.categories.length > 0 ? state.categories : DEFAULT_CATEGORIES;
+  list
+    .slice()
+    .sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99))
+    .forEach((c) => {
+      map[c.name] = c.color || '#2563eb';
+    });
+  // Include any ad-hoc category names present on existing projects
+  for (const p of state?.projects || []) {
+    if (p.category && !map[p.category]) {
+      map[p.category] = getCategoryColor(p.category, state);
+    }
+  }
+  return map;
+}
 
 export function daysBetween(earlierIso, laterMs) {
   const t = typeof earlierIso === 'number' ? earlierIso : Date.parse(earlierIso);
@@ -165,8 +196,9 @@ export function computeProjectMetrics(project, state, refNowMs, presetKey = 'bal
     }
   }
 
-  // 4. Manual Priority M(P)
-  const manual = Math.min(1, Math.max(0, (project.priority ?? 0.5) + (project.manualBoost ?? 0)));
+  // 4. Manual Priority M(P) — uses per-user overlay so shared projects keep independent order per user
+  const prefs = getEffectiveProjectPrefs(project, state);
+  const manual = Math.min(1, Math.max(0, prefs.priority + prefs.manualBoost));
 
   // Composite Score
   const score = Math.min(

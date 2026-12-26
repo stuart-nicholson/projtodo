@@ -20,11 +20,14 @@ export function recordMutation(state, op) {
   const nowMs = Date.parse(nowIso);
   const bucket = hourBucketFor(nowMs);
 
+  const actorId = op.actorId || state.settings?.userProfile?.displayName || 'Me';
+
   const fullOp = {
     opId: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     timestamp: nowIso,
+    actorId,
     label: op.label || `${op.entityType}.${op.field}`,
-    entityType: op.entityType, // 'project' | 'task' | 'pantry' | 'calendar' | 'friend' | 'journal' | 'periodic'
+    entityType: op.entityType, // 'project' | 'task' | 'pantry' | 'calendar' | 'friend' | 'journal' | 'periodic' | 'pref'
     entityId: op.entityId,
     projectId: op.projectId || (op.entityType === 'project' ? op.entityId : null),
     field: op.field,
@@ -81,11 +84,14 @@ export function recordMutation(state, op) {
 
   // Also log weighted change for project recency calculation
   if (fullOp.projectId && fullOp.changeWeight > 0) {
+    const proj = (state.projects || []).find((p) => p.id === fullOp.projectId);
     state.changeLog.push({
       id: `ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       batchId: batch.batchId,
+      hubId: proj?.hubId || 'personal',
       projectId: fullOp.projectId,
       entityId: fullOp.entityId,
+      actor: actorId,
       timestamp: nowIso,
       changeWeight: fullOp.changeWeight,
       summary: fullOp.label,
@@ -102,7 +108,8 @@ function getCollection(state, entityType) {
     calendar: state.calendarEvents,
     friend: state.friends,
     periodic: state.periodicTasks,
-    nag: state.nags
+    nag: state.nags,
+    category: state.categories
   };
   return map[entityType] || null;
 }
@@ -110,6 +117,14 @@ function getCollection(state, entityType) {
 export function applyInverseOp(state, op) {
   if (op.entityType === 'journal') {
     state.journalText = op.oldVal;
+    return true;
+  }
+
+  if (op.entityType === 'pref') {
+    state.userProjectPrefs = state.userProjectPrefs || {};
+    state.userProjectPrefs[op.entityId] = state.userProjectPrefs[op.entityId] || { projectId: op.entityId };
+    state.userProjectPrefs[op.entityId][op.field] = cloneVal(op.oldVal);
+    state.userProjectPrefs[op.entityId].updatedAt = new Date().toISOString();
     return true;
   }
 
@@ -148,19 +163,22 @@ export function undoLastImmediate(state) {
   return op;
 }
 
-export function revertHourlyBatch(state, batchId) {
+export function revertHourlyBatch(state, batchId, currentActorId = null) {
   const batch = (state.undoBatches || []).find((b) => b.batchId === batchId);
   if (!batch || batch.revertedAt) return null;
 
-  // Replay inverse ops in reverse order
+  // Actor-scoped rollback: only revert ops created by currentActorId (never clobber collaborator edits)
   for (let i = batch.ops.length - 1; i >= 0; i--) {
-    applyInverseOp(state, batch.ops[i]);
+    const op = batch.ops[i];
+    if (currentActorId && op.actorId && op.actorId !== currentActorId) continue;
+    applyInverseOp(state, op);
   }
   batch.revertedAt = new Date().toISOString();
 
-  // Mark changeLog entries from this batch as reverted so recency reflects rollback
   for (const ch of state.changeLog) {
-    if (ch.batchId === batchId) ch.revertedAt = batch.revertedAt;
+    if (ch.batchId === batchId && (!currentActorId || !ch.actor || ch.actor === currentActorId)) {
+      ch.revertedAt = batch.revertedAt;
+    }
   }
   return batch;
 }
